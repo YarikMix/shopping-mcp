@@ -9,7 +9,7 @@ class Stop extends Error {
 }
 const stop = (reason: StopReason): never => { throw new Stop(reason); };
 const temporary = new WeakMap<Tool, Set<string>>();
-const pausedDocuments = new WeakMap<PageRead, string>();
+const pausedDocuments = new WeakMap<PageRead, { documentId: string; href: string }>();
 const identityKey = (identity: PageIdentity) => `${identity.browserGeneration}:${identity.targetId}:${identity.pageId}`;
 const releaseKeys = ["upstreamVersion", "pluginVersion", "sourceCommit", "buildKind"];
 const allowedFields: Record<string, true> = {
@@ -55,6 +55,57 @@ function fields(value: unknown, depth = 0): unknown {
     } else result[key] = fields(item, depth + 1);
   }
   return result;
+}
+
+// Канонизация разрешена лишь до первого снимка и только для наблюдаемых маршрутов
+function firstArrival(input: PageRead, requested: URL, current: URL): boolean {
+  if (current.href === requested.href) return true;
+  if (current.origin !== requested.origin || current.username || current.password || current.hash) return false;
+  const values = current.searchParams;
+  if (new Set(values.keys()).size !== [...values].length) return false;
+  const exact = (allowed: Record<string, string | RegExp>) => [...values].every(([key, value]) => {
+    const rule = allowed[key];
+    return typeof rule === "string" ? value === rule : rule?.test(value) === true;
+  });
+  if (input.source === "dns" && input.operation === "search" && requested.pathname === "/search/" && requested.searchParams.get("p") === "1") {
+    const q = requested.searchParams.get("q");
+    if (!q || values.get("q") !== q) return false;
+    if (current.pathname === "/search/") return exact({ q, p: "1", category: /^[a-fA-F0-9]{16}$/ });
+    return /^\/catalog\/[a-fA-F0-9]{16}\/[A-Za-z0-9_-]+\/$/.test(current.pathname) && values.get("stock") === "now-today-tomorrow-later-out_of_stock" && values.get("order") === "popular" && exact({ q, stock: "now-today-tomorrow-later-out_of_stock", order: "popular" });
+  }
+  if (input.source === "yandex_market" && input.operation === "card" && current.pathname === requested.pathname) {
+    if (!readAddress({ ...input, url: current.href })) return false;
+    const aliases = ["wareId", "offerid", "do-waremd5"];
+    const requestedOffer = aliases.map(key => requested.searchParams.get(key)).find(value => value !== null);
+    const currentOffer = aliases.map(key => values.get(key)).find(value => value !== null);
+    if (requestedOffer && currentOffer !== requestedOffer) return false;
+    for (const [key, value] of requested.searchParams) {
+      if (!aliases.includes(key) && values.get(key) !== value) return false;
+    }
+    return [...values.keys()].every(key => requested.searchParams.has(key) || key === "nid" || key === "do-waremd5" || (key === "wareId" && requestedOffer !== undefined));
+  }
+  if (input.source === "ozon") {
+    if (input.operation === "card" && current.pathname === requested.pathname) {
+      const clean = new URL(current.href);
+      const sh = clean.searchParams.get("sh");
+      if (!sh || !/^[A-Za-z0-9_-]{1,100}$/.test(sh)) return false;
+      clean.searchParams.delete("sh");
+      return clean.href === requested.href;
+    }
+    if (input.operation === "search" && requested.pathname === "/search/" && requested.searchParams.get("page") === "1") {
+      const text = requested.searchParams.get("text");
+      if (!text || values.get("text") !== text) return false;
+      const servicePair = (!values.has("__rr") && !values.has("abt_att")) || (values.get("__rr") === "1" && values.get("abt_att") === "1");
+      if (!servicePair) return false;
+      if (current.pathname === "/search/") {
+        if (values.get("from_global") === "true") return exact({ text, from_global: "true" });
+        return values.get("page") === "1" && exact({ text, page: "1", __rr: "1", abt_att: "1" });
+      }
+      const flags = { brand_was_predicted: "true", category_was_predicted: "true", deny_category_prediction: "true" };
+      return /^\/category\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/$/.test(current.pathname) && Object.entries(flags).every(([key, value]) => values.get(key) === value) && exact({ text, ...flags, __rr: "1", abt_att: "1" });
+    }
+  }
+  return false;
 }
 
 export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T>): Promise<PageResult<T>> {
@@ -123,19 +174,23 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
       let current: URL;
       try { current = new URL(page.url); } catch { return stop("origin_changed"); }
       if (current.origin !== identity.origin) stop("origin_changed");
-      // Любая смена адреса означает новый документ, не повторяем прежнее чтение
-      if (current.href !== url!.href) stop("uncertain_outcome");
+      if (acceptedHref ? current.href !== acceptedHref : !firstArrival(input, url!, current)) stop("uncertain_outcome");
       if (page.dialog !== undefined && page.dialog !== null) stop("uncertain_outcome");
     }
-    let documentId = pausedDocuments.get(input);
+    const pausedDocument = pausedDocuments.get(input);
+    let documentId = pausedDocument?.documentId;
+    let acceptedHref = pausedDocument?.href;
     async function documentGuard() {
       verify(await mine());
       const { data } = await call("take_snapshot", { pageId: identity!.pageId });
       const root = data.snapshot;
       if (!object(root) || root.role !== "RootWebArea" || typeof root.id !== "string" || !root.id || typeof root.url !== "string") stop("unsupported");
-      if (new URL(root.url).origin !== identity!.origin) stop("origin_changed");
+      const snapshotUrl = new URL(root.url);
+      if (snapshotUrl.origin !== identity!.origin) stop("origin_changed");
+      if (acceptedHref ? snapshotUrl.href !== acceptedHref : !firstArrival(input, url!, snapshotUrl)) stop("uncertain_outcome");
       if (documentId !== undefined && root.id !== documentId) stop("uncertain_outcome");
       documentId = root.id;
+      acceptedHref = snapshotUrl.href;
       const pending = [root];
       while (pending.length) {
         const node = pending.pop()!;
@@ -177,7 +232,7 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
     const checkedAt = new Date().toISOString();
     if (payload.status === "captcha" || payload.status === "login") {
       const pausedRequest = { ...request, identity };
-      pausedDocuments.set(pausedRequest, documentId!);
+      pausedDocuments.set(pausedRequest, { documentId: documentId!, href: acceptedHref! });
       return { status: "paused", paused: { identity, request: pausedRequest, reason: payload.status, checkedAt, evidence: [] } };
     }
     if (payload.status === "dialog") stop("uncertain_outcome");
@@ -199,6 +254,9 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
       value: `${operation}: нужен совместимый нативный плагин со structuredContent, текущими grants и browserGeneration; JavaScript требует права evaluate_script и явного pageId`,
       url: evidenceUrl,
       checkedAt: new Date().toISOString(),
+    });
+    if (evidenceUrl && (reason === "uncertain_outcome" || reason === "denied")) evidence.push({
+      field: "browser_operation", value: `${operation}: ${reason}`, url: evidenceUrl, checkedAt: new Date().toISOString(),
     });
     return { status: "stopped", reason, evidence };
   }

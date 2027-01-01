@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readPage } from "../src/browser.ts";
 import { readAddress } from "../src/http.ts";
-import { verify } from "../src/verify.ts";
+import { verify, withVariantDetails } from "../src/verify.ts";
 import type { Query, ReadFailure, ShoppingIO, Tool } from "../src/types.ts";
 
 // Проверяем загрузку нового модуля отдельно от предметных ожиданий
@@ -45,6 +45,7 @@ function fixture(body: unknown, pageBody: unknown = card()) {
   let dom = false;
   let mixed = false;
   let renderedWidgets: Record<string, unknown> | undefined;
+  let landing: string | undefined;
   let controls: { label: string; disabled?: boolean; hidden?: boolean }[] = [];
   const tools = ["get_server_version", "list_pages", "new_page", "close_page", "take_snapshot", "evaluate_script"];
   const meta = { generation: "g", structured: true, background: true, tools: tools.map(n => `mcp__chrome_devtools_${n}`) };
@@ -52,10 +53,10 @@ function fixture(body: unknown, pageBody: unknown = card()) {
   const tool: Tool = {};
   for (const name of tools) tool[`mcp__chrome_devtools_${name}`] = async args => {
     if (name === "get_server_version") return pack({ upstreamVersion: "1.0.0", sourceCommit: "a".repeat(40), pluginVersion: `1.0.0-y.${"a".repeat(7)}`, buildKind: "release" });
-    if (name === "new_page") { active = String(args.url); created = true; calls.page.push(active); return pack({ createdPage: { id: 1, targetId: "t" } }); }
+    if (name === "new_page") { calls.page.push(String(args.url)); active = landing ?? String(args.url); created = true; return pack({ createdPage: { id: 1, targetId: "t" } }); }
     if (name === "list_pages") return pack({ pages: created ? [{ id: 1, targetId: "t", url: active, ownership: { state: "self" } }] : [] });
     if (name === "take_snapshot") return pack({ snapshot: { id: "doc", role: "RootWebArea", url: active } });
-    if (name === "close_page") { calls.closes++; return pack({}); }
+    if (name === "close_page") { calls.closes++; created = false; return pack({}); }
     const script = String(args.function);
     calls.scripts.push(script);
     const location = { get origin() { originReads++; return drift && originReads > 1 ? "https://other.example" : "https://www.ozon.ru"; }, href: active, pathname: new URL(active).pathname };
@@ -88,7 +89,7 @@ function fixture(body: unknown, pageBody: unknown = card()) {
     readPage(request) { return readPage(tool, request); },
     async resumePage() { throw new Error("Не запрашивалось"); },
   };
-  return { io, calls, setDrift: () => { drift = true; }, setBlock: (value: string) => { blocked = value; }, useDom: () => { dom = true; }, useMixed: (widgets?: Record<string, unknown>) => { dom = true; mixed = true; renderedWidgets = widgets; }, setControls: (value: typeof controls) => { controls = value; } };
+  return { io, calls, setDrift: () => { drift = true; }, setBlock: (value: string) => { blocked = value; }, useDom: () => { dom = true; }, useMixed: (widgets?: Record<string, unknown>) => { dom = true; mixed = true; renderedWidgets = widgets; }, setControls: (value: typeof controls) => { controls = value; }, setLanding: (value: string) => { landing = value; } };
 }
 
 describe("Ozon", () => {
@@ -370,6 +371,40 @@ describe("Ozon", () => {
     }
     expect("unsafe" in globalThis).toBe(false);
   });
+  for (const [name, price, cardPrice, priceKopecks, cardKopecks] of [
+    ["наблюдаемая группа U+2009", "12\u2009345\u2009₽", "11\u2009876\u2009₽", 1234500, 1187600],
+    ["несколько групп U+2009 с копейками", "12\u2009345\u2009678,90\u2009₽", "1\u2009234\u2009567.89\u2009₽", 1234567890, 123456789],
+    ["только Ozon Карта с U+2009", "неизвестно", "11\u2009876\u2009₽", null, 1187600],
+    ["слишком короткая группа", "12\u200934\u2009₽", "11\u200987\u2009₽", null, null],
+    ["лишняя соседняя цифра в группе", "12\u20093456\u2009₽", "11\u20098765\u2009₽", null, null],
+    ["четыре начальные цифры", "1234\u2009567\u2009₽", "9876\u2009543\u2009₽", null, null],
+    ["неполная средняя группа", "1\u200923\u2009456\u2009₽", "9\u200987\u2009654\u2009₽", null, null],
+    ["двойной разделитель", "12\u2009\u2009345\u2009₽", "11\u2009\u2009876\u2009₽", null, null],
+    ["соседняя цифра после валюты", "12\u2009345\u2009₽6", "11\u2009876\u2009₽5", null, null],
+    ["другие Unicode-пробелы не принимаются", "12\u200a345\u2009₽", "11\u2003876\u2009₽", null, null],
+  ] as const) {
+    const expected = { priceKopecks, conditionalPrice: cardKopecks === null ? null : { kopecks: cardKopecks, condition: "Ozon Карта" } };
+    for (const rendered of [false, true]) test(`цены поиска ${rendered ? "data-state" : "Composer"}: ${name}`, async () => {
+      const payload = search([{ ...tile(), mainState: [
+        { type: "textDS", id: "name", textDS: { text: "Кабель USB4" } },
+        { type: "priceV2", priceV2: { price: [{ text: price, textStyle: "PRICE" }, { text: cardPrice, textStyle: "CARD_PRICE" }] } },
+      ] }]);
+      const f = fixture(rendered ? "<html></html>" : payload, payload);
+      if (rendered) f.useDom();
+      const result = await searchOzon(query, 1, f.io);
+      expect(result.status).toBe("candidates");
+      expect(result.offers[0]).toMatchObject(expected);
+    });
+    test(`цены прямой карточки data-state: ${name}`, async () => {
+      const payload = card();
+      payload.widgetStates["webPrice-1"] = JSON.stringify({ price, cardPrice });
+      const f = fixture({}, payload);
+      f.useDom();
+      const result = await readOzonCard(ref, f.io);
+      expect(result.status).toBe("ok");
+      if (result.status === "ok") expect(result.offer).toMatchObject(expected);
+    });
+  }
   test("card price ambiguity: зачёркнутая цена и диапазон не становятся текущей", async () => {
     const f = fixture({}, card("123", "77", "900–1200 ₽"));
     const result = await readOzonCard(ref, f.io);
@@ -469,6 +504,168 @@ describe("Ozon", () => {
     expect(result.status).toBe("ok");
     if (result.status === "ok") expect(result.offer.evidence).toContainEqual(expect.objectContaining({ field: "Цвет товара", value: "Чёрный" }));
     expect(JSON.stringify(result)).not.toContain("PRIVATE_MARKER");
+  });
+  test("точный Composer 307 переключает только на исходную отрисованную выдачу", async () => {
+    const f = fixture({ status: "blocked", reason: "composer_render_required" }, search());
+    f.useDom();
+    expect((await searchOzon(query, 1, f.io)).status).toBe("candidates");
+    expect(f.calls.http).toHaveLength(1);
+    expect(f.calls.page).toEqual(["https://www.ozon.ru/search/?text=%D0%9A%D0%B0%D0%B1%D0%B5%D0%BB%D1%8C+USB4&page=1"]);
+  });
+  test("наблюдаемые data-state плитки без продавца не выдумывают доступность", async () => {
+    const item = tile();
+    const f = fixture("<html></html>", search([{ ...item, sellerId: undefined, action: { link: "/product/cable-123/?sh=opaque123" } }]));
+    f.useDom();
+    const result = await searchOzon(query, 1, f.io);
+    expect(result.status).toBe("candidates");
+    expect(result.offers[0]).toMatchObject({ sku: "123", sellerId: null, priceKopecks: 120000, inStock: null, orderable: null, url });
+  });
+  test("отрисованный category landing сохраняет исходный запрос и не пересылает флаги", async () => {
+    const f = fixture("<html></html>", search());
+    f.useDom();
+    f.setLanding("https://www.ozon.ru/category/cables-123/brand-456/?__rr=1&abt_att=1&brand_was_predicted=true&category_was_predicted=true&deny_category_prediction=true&text=%D0%9A%D0%B0%D0%B1%D0%B5%D0%BB%D1%8C+USB4");
+    const result = await searchOzon(query, 1, f.io);
+    expect(result.status).toBe("candidates");
+    expect(f.calls.page).toEqual(["https://www.ozon.ru/search/?text=%D0%9A%D0%B0%D0%B1%D0%B5%D0%BB%D1%8C+USB4&page=1"]);
+    expect(JSON.stringify(result)).not.toContain("__rr");
+    expect(JSON.stringify(result)).not.toContain("abt_att");
+  });
+  for (const landing of [
+    "https://www.ozon.ru/search/?from_global=true&text=cable",
+    "https://www.ozon.ru/search/?text=cable&page=1&__rr=1&abt_att=1",
+    "https://www.ozon.ru/category/cables-123/brand-456/?brand_was_predicted=true&category_was_predicted=true&deny_category_prediction=true&text=cable",
+    "https://www.ozon.ru/category/cables-123/brand-456/?__rr=1&abt_att=1&brand_was_predicted=true&category_was_predicted=true&deny_category_prediction=true&text=cable",
+  ]) for (const [nextPage, hasNextPage] of [
+    ["/search/?text=cable&page=2", true],
+    ["/search/?text=other&page=2", false],
+    ["https://example.org/search/?text=cable&page=2", false],
+    ["/search/?text=cable&page=2&page=2", false],
+    ["/search/?text=cable&page=1", false],
+  ] as const) test(`пагинация канонической первой страницы ${landing} -> ${nextPage}`, async () => {
+    const f = fixture("<html></html>", search([tile()], nextPage));
+    f.useDom();
+    f.setLanding(landing);
+    const result = await searchOzon({ ...query, text: "cable" }, 1, f.io);
+    expect(result.status).toBe("candidates");
+    expect(result.hasNextPage).toBe(hasNextPage);
+    expect(result.offers[0].sku).toBe("123");
+    expect(f.calls.page).toEqual(["https://www.ozon.ru/search/?text=cable&page=1"]);
+    expect(f.calls.http).toHaveLength(1);
+  });
+  for (const base of [
+    "https://www.ozon.ru/search/?text=cable&page=1",
+    "https://www.ozon.ru/category/cables-123/brand-456/?brand_was_predicted=true&category_was_predicted=true&deny_category_prediction=true&text=cable",
+  ]) for (const suffix of ["&__rr=1", "&abt_att=1", "&__rr=2&abt_att=1", "&__rr=1&abt_att=2", "&__rr=1&abt_att=1&__rr=1", "&__rr=1&abt_att=1&unexpected=1", "&__rr=1&abt_att=1&text=other", "&__rr=1&abt_att=1&page=2"]) test(`неподтверждённые service-параметры останавливают чтение ${base}${suffix}`, async () => {
+    const f = fixture("<html></html>", search([tile()], "/search/?text=cable&page=2"));
+    f.useDom();
+    f.setLanding(base + suffix);
+    const result = await searchOzon({ ...query, text: "cable" }, 1, f.io);
+    expect(result.status).toBe("manual_check");
+    expect(result.offers).toEqual([]);
+    expect(result.hasNextPage).toBe(false);
+    expect(f.calls.scripts).toEqual([]);
+    expect(f.calls.http).toHaveLength(1);
+  });
+  test("служебный sh первого прибытия не выходит из карточки и evidence", async () => {
+    const f = fixture({}, card());
+    f.setLanding(url + "?sh=opaque_123");
+    const result = await readOzonCard(ref, f.io);
+    expect(result.status).toBe("ok");
+    expect(JSON.stringify(result)).not.toContain("opaque_123");
+    expect(f.calls.page).toEqual([url]);
+  });
+  test("основные gallery и sticky привязывают наблюдаемую карточку без выдуманного наличия", async () => {
+    const f = fixture({}, { widgetStates: {
+      "webGallery-1": { sku: "123" }, "webStickyProducts-1": { sku: "123" },
+      "webProductHeading-1": { title: "Кабель" }, "webCurrentSeller-1": { sellerCell: { sellerId: "77" } },
+      "webPrice-1": { price: "1300 ₽", cardPrice: "1100 ₽" },
+    } });
+    f.useDom();
+    const result = await readOzonCard({ ...ref, variant: null }, f.io);
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") expect(result.offer).toMatchObject({ sku: "123", sellerId: "77", priceKopecks: 130000, inStock: null });
+  });
+  test("slug продавца только из sticky того же SKU получает отдельное пространство имён", async () => {
+    const f = fixture({}, { widgetStates: {
+      "webGallery-1": { sku: "123" }, "webStickyProducts-1": { sku: "123", seller: { link: "/seller/cable-store/" } },
+      "webProductHeading-1": { title: "Кабель" }, "webPrice-1": { price: "1300 ₽" },
+    } });
+    f.useDom();
+    const result = await readOzonCard({ source: "ozon", url, city: "Казань", sku: "123" }, f.io);
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") expect(result.offer).toMatchObject({ sellerId: "ozon_slug_cable-store", city: null, inStock: null });
+    expect(JSON.stringify(result)).not.toContain("/seller/");
+    expect(await readOzonCard({ ...ref, variant: null }, f.io)).toMatchObject({ status: "unrecognized", reason: "seller_changed" });
+  });
+  for (const link of ["https://example.org/seller/cable-store/", "/seller/cable-store/?token=hidden", "/seller/cable%2Fstore/", "/seller/cable-store/#fragment", "/seller/cable-store/extra/"]) test(`чужой или неоднозначный seller link не становится identity ${link}`, async () => {
+    const f = fixture({}, { widgetStates: {
+      "webStickyProducts-1": { sku: "123", seller: { link } }, "webProductHeading-1": { title: "Кабель" },
+    } });
+    const result = await readOzonCard({ source: "ozon", url, city: "Казань", sku: "123" }, f.io);
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") expect(result.offer.sellerId).toBeNull();
+  });
+  test("slug без собственного SKU не связывается по соседней gallery", async () => {
+    const f = fixture({}, { widgetStates: {
+      "webGallery-1": { sku: "123" }, "webStickyProducts-1": { seller: { link: "/seller/cable-store/" } }, "webProductHeading-1": { title: "Кабель" },
+    } });
+    const result = await readOzonCard({ source: "ozon", url, city: "Казань", sku: "123" }, f.io);
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") expect(result.offer.sellerId).toBeNull();
+  });
+  test("slug и отдельный numeric seller не объединяются без доказанной связи", async () => {
+    const f = fixture({}, { widgetStates: {
+      ...card().widgetStates, "webStickyProducts-1": { sku: "123", seller: { link: "/seller/cable-store/" } },
+    } });
+    expect((await readOzonCard(ref, f.io)).status).toBe("unrecognized");
+  });
+  test("rich-text названия характеристик сохраняют смысл и фильтрацию приватных полей", async () => {
+    const f = fixture({}, { widgetStates: { ...card().widgetStates, "webShortCharacteristics-1": { characteristics: [
+      { title: { textRs: [{ content: "Длина кабеля" }] }, values: [{ text: "0.25 м" }] },
+      { title: { textRs: [{ content: "Коннектор 1" }] }, values: [{ text: "USB-C штекер" }] },
+      { title: { textRs: [{ content: "Тип коннектора 2" }] }, values: [{ text: "USB-C штекер" }] },
+      { title: { textRs: [{ content: "Артикул производителя" }] }, values: [{ text: "CBL-25" }] },
+      { title: { textRs: [{ content: "Адрес доставки" }] }, values: [{ text: "PRIVATE_MARKER" }] },
+    ] } } });
+    f.useDom();
+    const result = await readOzonCard(ref, f.io);
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") {
+      expect(result.offer).toMatchObject({ variant: "0.25 м", article: "CBL-25", city: null });
+      const checked = verify(query, result.offer, result.offer, null);
+      expect(checked.offer.variantDetails?.connectors).toEqual(["usb_c_male", "usb_c_male"]);
+    }
+    expect(JSON.stringify(result)).not.toContain("PRIVATE_MARKER");
+  });
+  for (const [gender, expected] of [["Штекер (male)", ["usb_c_male", "usb_c_male"]], ["Гнездо (female)", ["usb_c_female", "usb_c_female"]]] as const) test(`номерные connector части составляются внутри одного виджета ${gender}`, async () => {
+    const f = fixture({}, { widgetStates: { ...card().widgetStates, "webShortCharacteristics-1": { characteristics: [
+      { title: { textRs: [{ content: "Коннектор 1" }] }, values: [{ text: "USB Type-C" }] },
+      { title: { textRs: [{ content: "Тип коннектора 1" }] }, values: [{ text: gender }] },
+      { title: { textRs: [{ content: "Коннектор 2" }] }, values: [{ text: "USB Type-C" }] },
+      { title: { textRs: [{ content: "Тип коннектора 2" }] }, values: [{ text: gender }] },
+    ] } } });
+    f.useDom();
+    const result = await readOzonCard({ ...ref, variant: null }, f.io);
+    expect(result.status).toBe("ok");
+    if (result.status !== "ok") return;
+    expect(withVariantDetails(result.offer).variantDetails?.connectors).toEqual([...expected]);
+    expect(result.offer.evidence.filter(item => item.field === "connector1").map(item => item.value)).toEqual([gender === "Штекер (male)" ? "USB-C штекер" : "USB-C гнездо"]);
+    expect(result.offer.evidence).toContainEqual(expect.objectContaining({ field: "Коннектор 1", value: "USB Type-C" }));
+    expect(result.offer.evidence).toContainEqual(expect.objectContaining({ field: "Тип коннектора 1", value: gender }));
+  });
+  for (const mode of ["missing", "conflicting", "mixed_widgets", "wrong_type", "contradictory_gender"]) test(`неполные или конфликтующие connector части остаются неизвестными ${mode}`, async () => {
+    const types = [1, 2].map(number => ({ name: `Коннектор ${number}`, values: [mode === "wrong_type" ? "USB Type-A" : "USB Type-C"] }));
+    const genders = [1, 2].map(number => ({ name: `Тип коннектора ${number}`, values: [mode === "contradictory_gender" ? "Штекер (female)" : "Штекер (male)"] }));
+    const first = [...types, ...(mode === "missing" || mode === "mixed_widgets" ? [] : genders)];
+    if (mode === "conflicting") first.push({ name: "Тип коннектора 1", values: ["Гнездо (female)"] });
+    const f = fixture({}, { widgetStates: { ...card().widgetStates,
+      "webShortCharacteristics-1": { characteristics: first },
+      ...(mode === "mixed_widgets" ? { "webShortCharacteristics-2": { characteristics: genders } } : {}),
+    } });
+    f.useDom();
+    const result = await readOzonCard({ ...ref, variant: null }, f.io);
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") expect(withVariantDetails(result.offer).variantDetails?.connectors).toBeNull();
   });
   test("unrecognized: неизвестная структура не означает пустую выдачу", async () => {
     const f = fixture({}, {});

@@ -21,10 +21,15 @@ const extractor = String.raw`function () {
   const money = value => {
     if (typeof value === "number") return Number.isFinite(value) && value > 0 && Number.isSafeInteger(Math.round(value * 100)) ? Math.round(value * 100) : null;
     if (typeof value !== "string") return null;
-    const match = value.trim().match(/^(\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?:[,.](\d{1,2}))?\s*(?:₽|руб\.?)?$/);
+    const match = value.trim().match(/^(\d{1,3}(?:[ \u00a0\u2009\u202f]\d{3})+|\d+)(?:[,.](\d{1,2}))?\s*(?:₽|руб\.?)?$/);
     if (!match) return null;
-    const amount = Number(match[1].replace(/[ \u00a0\u202f]/g, "")) * 100 + Number((match[2] || "").padEnd(2, "0"));
+    const amount = Number(match[1].replace(/[ \u00a0\u2009\u202f]/g, "")) * 100 + Number((match[2] || "").padEnd(2, "0"));
     return Number.isSafeInteger(amount) && amount > 0 ? amount : null;
+  };
+  const connectorGender = value => {
+    if (/^(?:штекер(?:\s*\(male\))?|male|plug)$/.test(value)) return "штекер";
+    if (/^(?:(?:гнездо|розетка)(?:\s*\(female\))?|female|socket)$/.test(value)) return "гнездо";
+    return null;
   };
   const cleanUrl = link => {
     if (typeof link !== "string" || /[\\\x00-\x20]/.test(link)) return null;
@@ -42,6 +47,19 @@ const extractor = String.raw`function () {
         }
       }
       return result.href;
+    } catch { return null; }
+  };
+  const widgetSeller = (key, data) => {
+    const explicit = id(data.seller?.sellerId);
+    if (explicit) return explicit;
+    if (!key.startsWith("webStickyProducts-") || id(data.sku) !== location.pathname.match(/(\d+)\/$/)?.[1]) return null;
+    const link = data.seller?.link;
+    if (typeof link !== "string" || /[\\\x00-\x20]/.test(link)) return null;
+    try {
+      const seller = new URL(link, origin);
+      if (seller.origin !== origin || seller.username || seller.password || seller.search || seller.hash) return null;
+      const slug = seller.pathname.match(/^\/seller\/([A-Za-z0-9][A-Za-z0-9_-]{0,79})\/$/)?.[1];
+      return slug ? "ozon_slug_" + slug : null;
     } catch { return null; }
   };
   const widgets = [];
@@ -95,7 +113,7 @@ const extractor = String.raw`function () {
       const anchors = group.filter(([key]) => /^(webProductHeading|webStickyProducts|webGallery|webSale)-/.test(key));
       if (!anchors.some(([, data]) => id(data.sku) || id(data.productId) || id(data.cellTrackingInfo?.product?.sku) || id(data.cellTrackingInfo?.product?.id))) {
         if (group !== rendered || !widgets.length) continue;
-        const currentSellers = new Set(widgets.flatMap(([key, data]) => /^(webProductHeading|webStickyProducts|webCurrentSeller)-/.test(key) ? [id(data.seller?.sellerId), id(data.sellerCell?.sellerId)].filter(Boolean) : []));
+        const currentSellers = new Set(widgets.flatMap(([key, data]) => /^(webProductHeading|webStickyProducts|webCurrentSeller)-/.test(key) ? [widgetSeller(key, data), id(data.sellerCell?.sellerId)].filter(Boolean) : []));
         const currentSku = location.pathname.match(/(\d+)\/$/)?.[1];
         for (const [key, data] of group) {
           const seller = id(data.sellerId) || id(data.seller?.sellerId);
@@ -104,7 +122,7 @@ const extractor = String.raw`function () {
         continue;
       }
       const skuValues = anchors.flatMap(([, data]) => [id(data.sku), id(data.productId), id(data.cellTrackingInfo?.product?.sku), id(data.cellTrackingInfo?.product?.id)]).filter(Boolean);
-      const sellerValues = group.flatMap(([key, data]) => /^(webProductHeading|webStickyProducts|webCurrentSeller)-/.test(key) ? [id(data.seller?.sellerId), id(data.sellerCell?.sellerId)] : []).filter(Boolean);
+      const sellerValues = group.flatMap(([key, data]) => /^(webProductHeading|webStickyProducts|webCurrentSeller)-/.test(key) ? [widgetSeller(key, data), id(data.sellerCell?.sellerId)] : []).filter(Boolean);
       const sku = skuValues[0];
       const seller = sellerValues[0];
       for (const [key, data] of group) {
@@ -125,12 +143,19 @@ const extractor = String.raw`function () {
     let hasItems = false;
     let hasNextPage = false;
     const current = new URL(location.href);
+    const params = current.searchParams;
+    const categoryFlags = { brand_was_predicted: "true", category_was_predicted: "true", deny_category_prediction: "true" };
+    const servicePair = (!params.has("__rr") && !params.has("abt_att")) || (params.get("__rr") === "1" && params.get("abt_att") === "1");
+    const categoryParamCount = params.has("__rr") ? 6 : 4;
+    const canonicalSearch = current.pathname === "/search/" && params.size === 2 && params.get("from_global") === "true" && params.has("text");
+    const canonicalCategory = /^\/category\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/$/.test(current.pathname) && servicePair && params.size === categoryParamCount && params.has("text") && Object.entries(categoryFlags).every(([key, value]) => params.get(key) === value);
+    const firstPage = params.get("page") === "1" || canonicalSearch || canonicalCategory;
     for (const [key, data] of widgets) {
       if (key.startsWith("megaPaginator-") && typeof data.nextPage === "string") {
         try {
           const next = new URL(data.nextPage, origin);
           const keys = [...next.searchParams.keys()];
-          hasNextPage = hasNextPage || (current.searchParams.get("page") === "1" && next.origin === origin && !next.username && !next.password && !next.hash && next.pathname === "/search/" && keys.length === 2 && keys.includes("text") && keys.includes("page") && next.searchParams.get("text") === current.searchParams.get("text") && next.searchParams.get("page") === "2");
+          hasNextPage = hasNextPage || (firstPage && next.origin === origin && !next.username && !next.password && !next.hash && next.pathname === "/search/" && keys.length === 2 && keys.includes("text") && keys.includes("page") && next.searchParams.get("text") === current.searchParams.get("text") && next.searchParams.get("page") === "2");
         } catch {}
       }
       if (!key.startsWith("tileGridDesktop-") || !Array.isArray(data.items)) continue;
@@ -183,7 +208,7 @@ const extractor = String.raw`function () {
       if (text(data.title)) set("title", text(data.title));
       const sku = id(data.sku) || id(data.productId);
       if (sku) skus.add(sku);
-      const seller = obj(data.seller) ? id(data.seller.sellerId) : null;
+      const seller = widgetSeller(key, data);
       if (seller) sellers.add(seller);
     }
     if (key.startsWith("webGallery-")) {
@@ -217,18 +242,36 @@ const extractor = String.raw`function () {
       fees.push(amounts.length === 1 ? amounts[0] : null);
     }
     if (key.startsWith("webShortCharacteristics-") && Array.isArray(data.characteristics)) {
+      const splitConnectors = new Map();
       for (const characteristic of data.characteristics.slice(0, 30)) {
         if (!obj(characteristic)) continue;
-        const names = { "Артикул производителя": "article", "Модель": "model", "Производитель": "manufacturer", "Бренд": "brand", "Длина": "variant", "Длина кабеля": "variant", "Скорость передачи данных": "speedGbps", "Тип разъема": "connectors", "Разъем 1": "connector1", "Разъем 2": "connector2", "Разъём 1": "connector1", "Разъём 2": "connector2", "Стандарт USB": "usb4" };
-        const field = Object.hasOwn(names, characteristic.name) ? names[characteristic.name] : null;
-        const label = text(characteristic.name);
+        const names = { "Артикул производителя": "article", "Модель": "model", "Производитель": "manufacturer", "Бренд": "brand", "Длина": "variant", "Длина кабеля": "variant", "Скорость передачи данных": "speedGbps", "Тип разъема": "connectors", "Разъем 1": "connector1", "Разъем 2": "connector2", "Разъём 1": "connector1", "Разъём 2": "connector2", "Коннектор 1": "connector1", "Коннектор 2": "connector2", "Тип коннектора 1": "connector1", "Тип коннектора 2": "connector2", "Стандарт USB": "usb4" };
+        const parts = characteristic.title?.textRs;
+        const richLabel = Array.isArray(parts) && parts.length <= 10 && parts.every(part => text(part?.content) !== null) ? parts.map(part => part.content).join("") : null;
+        const label = text(characteristic.name) || text(richLabel);
+        const field = Object.hasOwn(names, label) ? names[label] : null;
         if (!label || label.length > 100 || !/^[\p{L}\p{N} ()/-]+$/u.test(label) || /адрес|телефон|почт|email|e-mail|аккаунт|профил|получател|покупател|фио|парол|токен|cookie|доставк|владелец|account|address|phone|token|password|recipient|customer|user|session|secret|authorization|имя|фамили|отчеств|логин|паспорт/iu.test(label) || !Array.isArray(characteristic.values)) continue;
         const values = characteristic.values.slice(0, 10).map(value => text(obj(value) ? value.text : value)).filter(Boolean);
         const value = values.join(", ");
         if (!value || value.length > 200 || /[@<>\x00-\x1f\x7f]|https?:|(?:улица|проспект|квартира)\s|\+\d[\d ()-]{8}/iu.test(value)) continue;
         if (["article", "model", "manufacturer", "variant"].includes(field)) set(field, value);
-        if (field) offer.evidence.push({ field, value, url });
+        if (/^(?:Коннектор|Тип коннектора) [12]$/.test(label)) {
+          const parts = splitConnectors.get(field) || { types: [], genders: [] };
+          const normalized = value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+          const complete = normalized.replace(/[()]/g, "").match(/^usb(?:\s*type)?[- ]?c\s+(штекер|гнездо|розетка|male|female|plug|socket)$/);
+          if (complete) {
+            parts.types.push(true);
+            parts.genders.push(connectorGender(complete[1]));
+          } else if (label.startsWith("Коннектор ")) parts.types.push(/^usb(?:\s*type)?[- ]?c$/.test(normalized));
+          else parts.genders.push(connectorGender(normalized));
+          splitConnectors.set(field, parts);
+        } else if (field) offer.evidence.push({ field, value, url });
         offer.evidence.push({ field: label, value, url });
+      }
+      for (const [field, parts] of splitConnectors) {
+        const gender = parts.genders[0];
+        if (parts.types.length && parts.types.every(Boolean) && gender && parts.genders.every(value => value === gender)) offer.evidence.push({ field, value: "USB-C " + gender, url });
+        else offer.evidence.push({ field: "variant_conflict", value: "connectors", url });
       }
     }
   }
@@ -319,7 +362,17 @@ export async function searchOzon(query: Query, page: number, io: ShoppingIO): Pr
   const composer = new URL("https://www.ozon.ru/api/composer-api.bx/page/json/v2");
   composer.searchParams.set("url", `${url.pathname}${url.search}`);
   const response = await io.readPublic({ source: "ozon", operation: "search", url: composer.href });
-  if (response.status !== "ok") return fail(response.status, response.reason);
+  const render = async (): Promise<Listing> => {
+    const rendered = await io.readPage({ source: "ozon", operation: "search", url: url.href, extractor, decode: fields => listing(fields, page, new Date().toISOString()) });
+    if (rendered.status === "ok") return rendered.data;
+    if (rendered.status === "paused") return { ...fail("manual_check", rendered.paused.reason), paused: rendered.paused };
+    if (rendered.status === "stopped") return { ...fail("manual_check", rendered.reason), stopped: { reason: rendered.reason, evidence: rendered.evidence } };
+    return fail(rendered.status, rendered.reason);
+  };
+  if (response.status !== "ok") {
+    if (response.status === "blocked" && response.reason === "composer_render_required") return render();
+    return fail(response.status, response.reason);
+  }
   if (response.url !== composer.href) return fail("blocked", "redirect");
   if (response.body.trimStart().startsWith("<")) {
     if (/<(?:title|h1)\b[^>]*>\s*captcha\s*<\//i.test(response.body) || /\b(?:id|data-widget)\s*=\s*["']captcha["']/i.test(response.body) || /<form\b[^>]*action\s*=\s*["'][^"']*captcha/i.test(response.body)) return fail("manual_check", "captcha");
@@ -333,11 +386,7 @@ export async function searchOzon(query: Query, page: number, io: ShoppingIO): Pr
   if (object(parsed) && (parsed.status === "captcha" || parsed.status === "login")) return fail("manual_check", parsed.status);
   const initial = listing(object(parsed) ? parsed.data : null, page, response.checkedAt);
   if (initial.status !== "unrecognized") return initial;
-  const rendered = await io.readPage({ source: "ozon", operation: "search", url: url.href, extractor, decode: fields => listing(fields, page, new Date().toISOString()) });
-  if (rendered.status === "ok") return rendered.data;
-  if (rendered.status === "paused") return { ...fail("manual_check", rendered.paused.reason), paused: rendered.paused };
-  if (rendered.status === "stopped") return { ...fail("manual_check", rendered.reason), stopped: { reason: rendered.reason, evidence: rendered.evidence } };
-  return fail(rendered.status, rendered.reason);
+  return render();
 }
 
 export async function readOzonCard(ref: OfferRef, io: ShoppingIO): Promise<CardResult> {

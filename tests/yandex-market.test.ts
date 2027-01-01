@@ -32,13 +32,16 @@ type CardView = { city?: string | null; disabled?: boolean; ariaDisabled?: boole
 // Только граница DOM: селекторы обходят дерево, а не выбирают готовый ответ адаптера
 class FixtureElement {
   parentElement: FixtureElement | null = null;
+  declare open?: boolean;
   constructor(readonly tag: string, readonly attributes: Record<string, string> = {}, readonly children: (FixtureElement | string)[] = []) {
     for (const child of children) if (child instanceof FixtureElement) child.parentElement = this;
+    if (tag === "dialog") Object.defineProperty(this, "open", { configurable: true, get: () => this.getAttribute("open") !== null });
   }
   get textContent(): string { return this.children.map(child => typeof child === "string" ? child : child.textContent).join(""); }
   get innerText(): string { return this.textContent; }
   getAttribute(name: string): string | null { return this.attributes[name] ?? null; }
   private simple(selector: string): boolean {
+    if (selector === ":modal") return false;
     if (selector === ":disabled") {
       if (!["button", "input", "select", "textarea", "fieldset"].includes(this.tag)) return false;
       if (this.getAttribute("disabled") !== null) return true;
@@ -89,10 +92,18 @@ class FixtureElement {
     return result;
   }
   querySelector(selector: string): FixtureElement | null { return this.querySelectorAll(selector)[0] ?? null; }
+  getClientRects(): object[] {
+    for (let node: FixtureElement | null = this; node; node = node.parentElement) {
+      const style = Object.fromEntries((node.getAttribute("style") ?? "").split(";").map(item => item.split(":").map(value => value.trim())));
+      if (node.getAttribute("hidden") !== null || style.display === "none" || (node.tag === "dialog" && node.getAttribute("open") === null && !style.display)) return [];
+    }
+    return [{}];
+  }
   checkVisibility(options: { opacityProperty?: boolean; visibilityProperty?: boolean; contentVisibilityAuto?: boolean } = {}): boolean {
     for (let node: FixtureElement | null = this; node; node = node.parentElement) {
       if (node.getAttribute("hidden") !== null) return false;
       const style = Object.fromEntries((node.getAttribute("style") ?? "").split(";").map(item => item.split(":").map(value => value.trim())));
+      if (node.tag === "dialog" && node.getAttribute("open") === null && !style.display) return false;
       if (style.display === "none" || style["content-visibility"] === "hidden") return false;
       if (options.opacityProperty && style.opacity === "0") return false;
       if (options.visibilityProperty && ["hidden", "collapse"].includes(style.visibility)) return false;
@@ -120,22 +131,22 @@ function semanticView(view: CardView): FixtureElement[] {
   if (view.unrelatedButton) nodes.push(element("aside", {}, element("button", {}, "В корзину")));
   return nodes;
 }
-function browserIO(collections: string, pageUrl = url, options: { drift?: boolean; forbidden?: boolean; initialOrigin?: string; body?: string; login?: boolean; view?: CardView; capture?: (tool: Tool) => void } = {}): ShoppingIO {
+function browserIO(collections: string, pageUrl = url, options: { drift?: boolean; forbidden?: boolean; initialOrigin?: string; body?: string; login?: boolean; toolDialog?: boolean; view?: CardView; nodes?: FixtureElement[]; requestedUrl?: string; capture?: (tool: Tool) => void } = {}): ShoppingIO {
   const names = ["get_server_version", "list_pages", "take_snapshot", "evaluate_script", "new_page", "close_page"];
   const grants = names.map(name => `mcp__chrome_devtools_${name}`);
   let opened = false;
   const envelope = (data: object, rawContent?: string) => ({ details: { structuredContent: { ...data, agentBrowser: { generation: "g1", structured: true, background: true, tools: grants } }, rawContent } });
   const tool: Tool = {};
   tool.mcp__chrome_devtools_get_server_version = async () => envelope({ upstreamVersion: "1.0.0", sourceCommit: "a".repeat(40), pluginVersion: "1.0.0-y.aaaaaaa", buildKind: "release" });
-  tool.mcp__chrome_devtools_new_page = async request => { expect(request.url).toBe(pageUrl); opened = true; return envelope({ createdPage: { id: 1, targetId: "t1" } }); };
-  tool.mcp__chrome_devtools_list_pages = async () => envelope({ pages: opened ? [{ id: 1, targetId: "t1", url: pageUrl, ownership: { state: "self" } }] : [] });
+  tool.mcp__chrome_devtools_new_page = async request => { expect(request.url).toBe(options.requestedUrl ?? pageUrl); opened = true; return envelope({ createdPage: { id: 1, targetId: "t1" } }); };
+  tool.mcp__chrome_devtools_list_pages = async () => envelope({ pages: opened ? [{ id: 1, targetId: "t1", url: pageUrl, ownership: { state: "self" }, ...options.toolDialog ? { dialog: { type: "alert" } } : {} }] : [] });
   tool.mcp__chrome_devtools_take_snapshot = async () => envelope({ snapshot: { id: "doc1", role: "RootWebArea", url: pageUrl } });
   tool.mcp__chrome_devtools_close_page = async () => { opened = false; return envelope({}); };
   tool.mcp__chrome_devtools_evaluate_script = async request => {
     let reads = 0;
     const location = { get origin() { if (options.initialOrigin) return options.initialOrigin; return options.drift && reads ? "https://example.org" : origin; }, href: pageUrl, pathname: new URL(pageUrl).pathname };
     const patches = [...collections.matchAll(/<noframes[^>]*>([\s\S]*?)<\/noframes>/g)].map(match => element("noframes", { "data-apiary": "patch" }, match[1]));
-    const nodes = options.view ? semanticView(options.view) : [];
+    const nodes = options.view ? semanticView(options.view) : [...options.nodes ?? []];
     if (options.login) nodes.push(element("form", { action: "https://passport.yandex.ru/auth" }));
     const body = element("body", {}, options.body ?? "", ...patches, ...nodes);
     const readDOM = () => { reads++; if (options.forbidden) throw new Error("Лишнее чтение страницы"); };
@@ -424,6 +435,389 @@ test("HTTP captcha не повторяется браузером", async () => 
   expect(result.status).toBe("manual_check");
   expect(result.reasons).toEqual(["captcha"]);
   expect(result.offers).toEqual([]);
+});
+const liveWare = "Abcdefghijklmnopqr_-12";
+const liveUrl = `${origin}/card/cable/123?do-waremd5=${liveWare}&nid=456`;
+type LiveView = { payload?: object; product?: object; sale?: object; region?: number; duplicateProduct?: boolean; duplicatePrimary?: boolean; button?: Record<string, string>; missingButton?: boolean; extraPrices?: object[]; stickyPayload?: object };
+function liveView(view: LiveView = {}): FixtureElement[] {
+  const product = { "@type": "Product", sku: "sku1", name: "Кабель", brand: { "@type": "Brand", name: "Example" }, offers: { "@type": "Offer", url: liveUrl, availability: "https://schema.org/InStock", price: "2300", priceCurrency: "RUB", ...view.sale }, ...view.product };
+  const primary = (extra: object = {}) => element("section", { "data-zone-name": "productSnippet", "data-zone-data": JSON.stringify({ price: 2300, wareId: liveWare, shopId: "shop1", marketSku: "sku1", oskuId: "123", shopSku: "merchant-sku", additionalPrices: view.extraPrices ?? [{ priceType: "withDiscount", priceValue: 2300 }, { priceType: "yaBank", priceValue: 2000 }], ...view.payload, ...extra }) }, element("div", { "data-auto": "default-offer-actions" }, ...view.missingButton ? [] : [element("button", { "data-auto": "default-offer-buy-now-button", ...view.button }, "Купить сейчас")]));
+  return [element("script", { type: "application/ld+json" }, JSON.stringify(product)), ...view.duplicateProduct ? [element("script", { type: "application/ld+json" }, JSON.stringify(product))] : [], element("main", {}, primary(), ...view.duplicatePrimary ? [primary(view.stickyPayload)] : []), element("aside", { "data-zone-name": "productSnippet", "data-zone-data": JSON.stringify({ price: 1, wareId: "neighbor", shopId: "shop2", marketSku: "sku2" }) }, element("button", {}, "Купить сейчас")), element("div", { "data-zone-name": "deliveryPoint", "data-zone-data": JSON.stringify({ regionId: view.region ?? 213, address: "PRIVATE_MARKER" }) })];
+}
+async function readLive(view: LiveView = {}, ref: object = {}) {
+  return readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва", ...ref }, browserIO("", liveUrl, { nodes: liveView(view) }));
+}
+test("живая первичная карточка связывает JSON-LD SKU, ware и продавца без соседей", async () => {
+  const result = await readLive();
+  expect(result.status).toBe("ok");
+  if (result.status !== "ok") return;
+  expect(result.offer).toMatchObject({ url: liveUrl, productId: "123", sku: "sku1", offerId: liveWare, sellerId: "shop1", title: "Кабель", manufacturer: "Example", priceKopecks: 230000, city: "Москва", orderable: true, inStock: null, feeKopecks: null });
+  expect(result.offer.conditionalPrice).toEqual({ kopecks: 200000, condition: "Оплата Яндекс Пэй" });
+  expect(JSON.stringify(result)).not.toContain("PRIVATE_MARKER");
+});
+for (const view of [
+  { payload: { wareId: "neighbor" } }, { payload: { marketSku: "sku2" } }, { payload: { oskuId: "999" } },
+  { sale: { url: `${origin}/card/cable/123?do-waremd5=Zbcdefghijklmnopqr_-12&nid=456` } },
+  { duplicateProduct: true }, { duplicatePrimary: true, stickyPayload: { shopId: "shop2" } },
+]) test(`конфликт живых якорей не подтверждает оффер ${JSON.stringify(view)}`, async () => {
+  expect((await readLive(view)).status).toBe("unrecognized");
+});
+test("одинаковый липкий оффер не делает первичный неоднозначным и LD цена не заменяет цену продавца", async () => {
+  const result = await readLive({ duplicatePrimary: true, sale: { price: "479" } });
+  expect(result.status).toBe("ok");
+  if (result.status === "ok") expect(result.offer.priceKopecks).toBe(230000);
+});
+test("отсутствующая первичная кнопка не заменяется соседней", async () => {
+  const result = await readLive({ missingButton: true });
+  expect(result.status).toBe("ok");
+  if (result.status === "ok") expect(result.offer.orderable).toBeNull();
+});
+test("нетипизированные цены не заимствуются из JSON-LD", async () => {
+  const result = await readLive({ extraPrices: [], sale: { price: "479" } });
+  expect(result.status).toBe("ok");
+  if (result.status === "ok") {
+    expect(result.offer.priceKopecks).toBeNull();
+    expect(result.offer.conditionalPrice).toBeNull();
+  }
+});
+test("живой ref не подменяет продавца", async () => {
+  expect((await readLive({}, { sellerId: "shop2" })).status).toBe("unrecognized");
+});
+for (const button of [{ disabled: "" }, { "aria-disabled": "true" }, { hidden: "" }]) test(`живая недоступная покупка не подтверждает заказ ${JSON.stringify(button)}`, async () => {
+  const result = await readLive({ button });
+  expect(result.status).toBe("ok");
+  if (result.status === "ok") expect(result.offer.orderable).not.toBe(true);
+});
+test("живая неоднозначная цена и неизвестный регион не становятся подтверждением", async () => {
+  const result = await readLive({ region: 2, sale: { price: "2200" }, extraPrices: [{ priceType: "yaBank", priceValue: 2000 }, { priceType: "yaBank", priceValue: 1900 }] });
+  expect(result.status).toBe("ok");
+  if (result.status !== "ok") return;
+  expect(result.offer.priceKopecks).toBeNull();
+  expect(result.offer.conditionalPrice).toBeNull();
+  expect(result.offer.city).toBeNull();
+});
+test("поиск не смешивает do-waremd5 соседнего оффера с payload", async () => {
+  const result = await searchMarket(query, 1, http(zone({ wareId: "neighbor" }, liveUrl)));
+  expect(result.offers).toEqual([]);
+});
+for (const options of [{ body: "SmartCaptcha" }, { login: true }]) test(`живая блокировка имеет приоритет над первичным оффером ${JSON.stringify(options)}`, async () => {
+  const result = await readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва" }, browserIO("", liveUrl, { nodes: liveView(), ...options }));
+  expect(result.status).toBe("paused");
+});
+test("поиск сохраняет do-waremd5 и nid без реконструкции", async () => {
+  const result = await searchMarket(query, 1, http(zone({ wareId: liveWare }, liveUrl)));
+  expect(result.offers[0]?.url).toBe(liveUrl);
+});
+for (const requestedUrl of [
+  `${origin}/card/cable/123?do-waremd5=${liveWare}`,
+  `${origin}/card/cable/123?nid=456&do-waremd5=${liveWare}`,
+  `${origin}/card/cable/123`,
+  `${origin}/card/cable/123?wareId=${liveWare}`,
+]) test(`первое разрешённое прибытие сохраняет исходную ссылку и доказательства ${requestedUrl}`, async () => {
+  const result = await readMarketCard({ source: "yandex_market", url: requestedUrl, city: "Москва", offerId: liveWare }, browserIO("", liveUrl, { requestedUrl, nodes: liveView() }));
+  expect(result.status).toBe("ok");
+  if (result.status !== "ok") return;
+  expect(result.offer.url).toBe(requestedUrl);
+  expect(result.offer.offerId).toBe(liveWare);
+  expect(result.offer.evidence.every(entry => entry.url === requestedUrl)).toBe(true);
+});
+test("исходный do-waremd5 связывает прибытие без дополнительного ref.offerId", async () => {
+  const requestedUrl = `${origin}/card/cable/123?do-waremd5=${liveWare}`;
+  const result = await readMarketCard({ source: "yandex_market", url: requestedUrl, city: "Москва" }, browserIO("", liveUrl, { requestedUrl, nodes: liveView() }));
+  expect(result.status).toBe("ok");
+  if (result.status === "ok") expect(result.offer.url).toBe(requestedUrl);
+});
+test("канонизация без исходной идентичности не придумывает выбранный оффер", async () => {
+  const requestedUrl = `${origin}/card/cable/123`;
+  const result = await readMarketCard({ source: "yandex_market", url: requestedUrl, city: "Москва" }, browserIO("", liveUrl, { requestedUrl, nodes: liveView() }));
+  expect(result.status).toBe("unrecognized");
+});
+for (const requestedUrl of [
+  `${origin}/card/cable/123?do-waremd5=Zbcdefghijklmnopqr_-12`,
+  `${origin}/card/cable/123?do-waremd5=${liveWare}&nid=999`,
+]) test(`канонизация не заменяет оффер или исходный nid ${requestedUrl}`, async () => {
+  const result = await readMarketCard({ source: "yandex_market", url: requestedUrl, city: "Москва", offerId: liveWare }, browserIO("", liveUrl, { requestedUrl, nodes: liveView() }));
+  expect(result.status).not.toBe("ok");
+});
+test("товарный JSON-LD без query подтверждает только товар а первичный snippet связывает оффер", async () => {
+  const result = await readLive({ sale: { url: `${origin}/card/cable/123`, price: "479" } });
+  expect(result.status).toBe("ok");
+  if (result.status === "ok") expect(result.offer.priceKopecks).toBe(230000);
+});
+test("поиск и живая карточка связывают supplierId при общем shopId и пустом query JSON-LD", async () => {
+  for (const sellerId of ["supplier1", "supplier2"]) {
+    const listing = await searchMarket(query, 1, http(zone({ wareId: liveWare, shopId: "431782", supplierId: sellerId }, liveUrl)));
+    expect(listing.offers[0]?.sellerId).toBe(sellerId);
+    const candidate = listing.offers[0];
+    expect(candidate).toBeDefined();
+    if (!candidate) continue;
+    const result = await readMarketCard({ ...candidate, city: "Москва", sellerId }, browserIO("", liveUrl, { nodes: liveView({ sale: { url: `${origin}/card/cable/123`, price: "479" }, payload: { shopId: "431782", supplierId: sellerId } }) }));
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") {
+      expect(result.offer.sellerId).toBe(sellerId);
+      expect(result.offer.priceKopecks).toBe(230000);
+      expect(result.offer.sku).toBe("sku1");
+      expect(result.offer.offerId).toBe(liveWare);
+    }
+  }
+});
+for (const view of [
+  { sale: { url: `${origin}/card/other/999` } },
+  { sale: { url: `${origin}/card/cable/123?sku=sku2` } },
+  { sale: { url: `${origin}/card/cable/123?uniqueId=supplier2` } },
+  { sale: { url: `https://example.org/card/cable/123` } },
+  { duplicatePrimary: true, stickyPayload: { supplierId: "supplier2" } },
+  { payload: { supplierId: "" } },
+]) test(`конфликт товарного JSON-LD или supplierId не подтверждает карточку ${JSON.stringify(view)}`, async () => {
+  const result = await readLive({ ...view, payload: { supplierId: "supplier1", ...view.payload } }, { sellerId: "supplier1" });
+  expect(result.status).toBe("unrecognized");
+});
+test("положительно скрытый немодальный шаблон не блокирует живую карточку", async () => {
+  const hidden = element("div", { role: "dialog", style: "display:block;opacity:0" });
+  const result = await readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва" }, browserIO("", liveUrl, { nodes: [...liveView(), hidden] }));
+  expect(result.status).toBe("ok");
+});
+for (const dialog of [
+  element("div", { role: "dialog" }),
+  element("div", { role: "dialog", "aria-modal": "true", hidden: "" }),
+  element("div", { role: "dialog", "aria-modal": "unknown", hidden: "" }),
+  element("dialog", { role: "dialog", hidden: "" }),
+  Object.assign(element("div", { role: "dialog", hidden: "" }), { checkVisibility() { throw new Error("Нет подтверждения видимости"); } }),
+  element("div", { role: "alertdialog", hidden: "" }),
+  element("dialog", { hidden: "" }),
+  Object.assign(element("div", { role: "dialog", hidden: "" }), { checkVisibility: undefined }),
+]) test(`видимый модальный или неопределённый диалог останавливает чтение ${JSON.stringify(dialog.attributes)}`, async () => {
+  const result = await readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва" }, browserIO("", liveUrl, { nodes: [...liveView(), element("div", { role: "dialog", hidden: "" }), dialog as FixtureElement] }));
+  expect(result.status).toBe("stopped");
+  if (result.status === "stopped") expect(result.reason).toBe("uncertain_outcome");
+});
+for (const attributes of [{}, { style: "display:none" }, { hidden: "" }]) test(`закрытый нативный шаблон в header не блокирует живой оффер ${JSON.stringify(attributes)}`, async () => {
+  const header = element("header", {}, element("dialog", attributes));
+  const result = await readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва" }, browserIO("", liveUrl, { nodes: [...liveView(), header] }));
+  expect(result.status).toBe("ok");
+  if (result.status === "ok") expect(result.offer).toMatchObject({ offerId: liveWare, sellerId: "shop1", sku: "sku1", priceKopecks: 230000, orderable: true });
+});
+const uncertainNativeDialogs: [string, (dialog: FixtureElement) => void][] = [
+  ["открыт", dialog => { dialog.attributes.open = ""; }],
+  ["нет свойства open", dialog => { delete dialog.open; }],
+  ["open не boolean", dialog => { Object.defineProperty(dialog, "open", { value: null }); }],
+  ["role dialog", dialog => { dialog.attributes.role = "dialog"; }],
+  ["role alertdialog", dialog => { dialog.attributes.role = "alertdialog"; }],
+  ["неоднозначный role", dialog => { dialog.attributes.role = ""; }],
+  ["aria-modal true", dialog => { dialog.attributes["aria-modal"] = "true"; }],
+  ["aria-modal false", dialog => { dialog.attributes["aria-modal"] = "false"; }],
+  ["неоднозначный aria-modal", dialog => { dialog.attributes["aria-modal"] = "unknown"; }],
+  ["modal", dialog => {
+    const matches = dialog.matches.bind(dialog);
+    dialog.matches = selector => selector === ":modal" || matches(selector);
+  }],
+  ["неизвестный modal", dialog => {
+    const matches = dialog.matches.bind(dialog);
+    Object.assign(dialog, { matches(selector: string) { return selector === ":modal" ? undefined : matches(selector); } });
+  }],
+  ["проверка modal бросает", dialog => {
+    const matches = dialog.matches.bind(dialog);
+    dialog.matches = selector => { if (selector === ":modal") throw new Error("Нет подтверждения модальности"); return matches(selector); };
+  }],
+  ["не подтверждён native dialog", dialog => {
+    const matches = dialog.matches.bind(dialog);
+    dialog.matches = selector => selector !== "dialog" && matches(selector);
+  }],
+  ["есть прямоугольник при opacity 0", dialog => { dialog.attributes.style = "display:block;opacity:0"; }],
+  ["нет проверки прямоугольников", dialog => { Object.assign(dialog, { getClientRects: undefined }); }],
+  ["неизвестное число прямоугольников", dialog => { Object.assign(dialog, { getClientRects: () => ({}) }); }],
+  ["проверка прямоугольников бросает", dialog => { dialog.getClientRects = () => { throw new Error("Нет подтверждения геометрии"); }; }],
+  ["видим", dialog => { dialog.checkVisibility = () => true; }],
+  ["нет проверки видимости", dialog => { Object.assign(dialog, { checkVisibility: undefined }); }],
+  ["неизвестная видимость", dialog => { Object.assign(dialog, { checkVisibility: () => undefined }); }],
+  ["проверка видимости бросает", dialog => { dialog.checkVisibility = () => { throw new Error("Нет подтверждения видимости"); }; }],
+];
+for (const [name, change] of uncertainNativeDialogs) test(`нативный диалог без полного доказательства закрытого шаблона останавливает чтение: ${name}`, async () => {
+  const dialog = element("dialog", { style: "display:none" });
+  change(dialog);
+  const result = await readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва" }, browserIO("", liveUrl, { nodes: [...liveView(), element("header", {}, dialog)] }));
+  expect(result.status).toBe("stopped");
+  if (result.status === "stopped") expect(result.reason).toBe("uncertain_outcome");
+});
+test("закрытый нативный диалог вне header не считается подтверждённым шаблоном", async () => {
+  const result = await readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва" }, browserIO("", liveUrl, { nodes: [...liveView(), element("dialog")] }));
+  expect(result.status).toBe("stopped");
+  if (result.status === "stopped") expect(result.reason).toBe("uncertain_outcome");
+});
+test("закрытый нативный шаблон не скрывает следующий открытый диалог", async () => {
+  const header = element("header", {}, element("dialog"), element("dialog", { open: "" }));
+  const result = await readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва" }, browserIO("", liveUrl, { nodes: [...liveView(), header] }));
+  expect(result.status).toBe("stopped");
+  if (result.status === "stopped") expect(result.reason).toBe("uncertain_outcome");
+});
+test("закрытый DOM шаблон не обходит нативный диалог инструмента", async () => {
+  const header = element("header", {}, element("dialog"));
+  const result = await readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва" }, browserIO("", liveUrl, { toolDialog: true, nodes: [...liveView(), header] }));
+  expect(result.status).toBe("stopped");
+  if (result.status === "stopped") expect(result.reason).toBe("uncertain_outcome");
+});
+for (const dialog of [
+  '<div role="dialog" hidden></div>', '<dialog hidden></dialog>',
+  '<header><dialog open></dialog></header>', '<header><dialog open="false"></dialog></header>',
+  '<header><dialog role></dialog></header>', '<header><dialog role="dialog"></dialog></header>',
+  '<header><dialog aria-modal></dialog></header>', '<header><dialog aria-modal="false"></dialog></header>',
+  '<header><dialog><dialog open></dialog></dialog></header>',
+  '<header><dialog></dialog><div role="dialog"></div></header>',
+  '<header><dialog></dialog></header><dialog open></dialog>',
+  '<header><dialog></header>', '<header><dialog/>', '<header></header><dialog></dialog>',
+  '<header><dialog class="broken></dialog></header>', '<header><dialog',
+  '<header><dialog></dialog></header invalid>', '<header><div><dialog></div></dialog></header>',
+  '<header><div><dialog><header></dialog></header></div></header>',
+  '<header><div><header></header><dialog></dialog></div></header>',
+  '<header><div><dialog open><header></header></dialog></div></header>',
+  '<header><div><dialog role="dialog"><header></header></dialog></div></header>',
+]) test(`HTTP неопределённый или активный диалог останавливает чтение ${dialog}`, async () => {
+  const result = await searchMarket(query, 1, http(dialog + zone()));
+  expect(result.status).toBe("manual_check");
+  expect(result.reasons).toEqual(["dialog"]);
+});
+for (const dialog of [
+  '<header><dialog></dialog></header>',
+  '<HEADER><DIALOG CLASS="template"></DIALOG></HEADER>',
+  '<header class="head"><dialog class="template"><span>Выбор города</span></dialog></header>',
+  '<header><dialog class="template" aria-labelledby="city-title"><h2 id="city-title">Выбор города</h2></dialog></header>',
+  '<header data-zone-name="header"><div><dialog class="template" aria-labelledby="label"><header>Город</header><span id="label">Выбор города</span></dialog></div></header>',
+]) test(`HTTP закрытый header шаблон сохраняет анонимную выдачу ${dialog}`, async () => {
+  const result = await searchMarket(query, 1, { ...http(dialog + zone()), async readPage() { throw new Error("Распознанная HTTP-выдача не требует DOM"); } });
+  expect(result.status).toBe("candidates");
+  expect(result.offers[0]).toMatchObject({ url, offerId: "offer1", priceKopecks: 220000 });
+});
+test("закрытый HTTP header шаблон сохраняет первичные SSR productSnippet предложения", async () => {
+  const body = '<header data-zone-name="header"><div><dialog class="template" aria-labelledby="label"><header>Город</header><span id="label">Выбор города</span></dialog></div></header>' + patch({
+    productShowPlace: { p: { productId: "123", productSnippetId: "prime-offer1", urls: { direct: url } } },
+    productSnippet: { "prime-offer1": { productPayload: { title: { value: "Кабель" }, cartButton: { price: { valueFmt: "2 200" } } }, baobabPayload: { wareId: "offer1", shopId: "shop1", marketSku: "sku1" } } },
+    visibleSearchResult: { r: { hasNextPage: true } },
+  });
+  const result = await searchMarket(query, 1, { ...http(body), async readPage() { throw new Error("SSR не требует DOM"); } });
+  expect(result.status).toBe("candidates");
+  expect(result.hasNextPage).toBe(true);
+  expect(result.offers[0]).toMatchObject({ url, offerId: "offer1", priceKopecks: 220000 });
+});
+for (const attributes of [
+  'role="&#100;ialog"', 'role="&#x64;ialog"', 'role=&#100;ialog',
+  'ROLE="DiAlOg"', 'role="button &#97;lertdialog"', 'role="\talertdialog\nbutton "',
+  'role="&#100ialog"', 'role="&#x64ialog"', 'role="button&#32;dialog"',
+  'role="button&Tab;dialog"', 'role="button&NewLine;alertdialog"',
+  'role="&#1114112;dialog"', 'role="&#xD800;"', 'role="&#0;"',
+  'role="&#9999999999999999999999999999999;"', 'role="&#x;dialog"',
+  'role', 'role=""', 'role="dialog" role="button"', 'role="dialog',
+]) test(`HTTP вторичный role диалог не скрывается за закрытым header шаблоном: ${attributes}`, async () => {
+  const body = '<header><dialog class="template"></dialog></header><div hidden ' + attributes + '></div>' + zone();
+  const result = await searchMarket(query, 1, { ...http(body), async readPage() { throw new Error("После HTTP-диалога DOM запрещён"); } });
+  expect(result.status).toBe("manual_check");
+  expect(result.reasons).toEqual(["dialog"]);
+  expect(result.offers).toEqual([]);
+});
+for (const attributes of ['role="button"', 'role="button&#32;navigation"', 'role=BuTtOn']) test(`HTTP обычные роли не скрывают предложение: ${attributes}`, async () => {
+  const result = await searchMarket(query, 1, http('<div ' + attributes + '></div>' + zone()));
+  expect(result.status).toBe("candidates");
+  expect(result.offers[0]?.offerId).toBe("offer1");
+});
+for (const [prefix, reason] of [['SmartCaptcha', 'captcha'], ['<form action="https://passport.yandex.ru/auth"></form>', 'login']] as const) test(`вложенный закрытый HTTP шаблон не обходит ${reason}`, async () => {
+  const result = await searchMarket(query, 1, http(prefix + '<header><div><dialog class="template"><header>Город</header></dialog></div></header>' + zone()));
+  expect(result.status).toBe("manual_check");
+  expect(result.reasons).toEqual([reason]);
+  expect(result.offers).toEqual([]);
+});
+for (const collections of ["", card(null)]) test(`обратный alias do-waremd5 в wareId сохраняет первичный оффер при постороннем SSR: ${collections !== ""}`, async () => {
+  const arrival = `${origin}/card/cable/123?wareId=${liveWare}&nid=456`;
+  const result = await readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва" }, browserIO(collections, arrival, { requestedUrl: liveUrl, nodes: liveView() }));
+  expect(result.status).toBe("ok");
+  if (result.status !== "ok") return;
+  expect(result.offer).toMatchObject({ url: liveUrl, offerId: liveWare, sku: "sku1", sellerId: "shop1", priceKopecks: 230000 });
+  expect(result.offer.evidence.every(entry => entry.url === liveUrl)).toBe(true);
+});
+for (const view of [{ payload: { wareId: "neighbor" } }, { duplicateProduct: true }]) test(`конфликт первичного якоря не заменяется подходящим старым SSR: ${JSON.stringify(view)}`, async () => {
+  const arrival = `${origin}/card/cable/123?wareId=${liveWare}&nid=456`;
+  const result = await readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва" }, browserIO(card(1200, { wareId: liveWare }), arrival, { requestedUrl: liveUrl, nodes: liveView(view) }));
+  expect(result.status).toBe("unrecognized");
+});
+test("старый формат с длинным wareId без живого якоря сохраняет свою цену", async () => {
+  const legacyUrl = `${origin}/card/cable/123?wareId=${liveWare}`;
+  const result = await readMarketCard({ source: "yandex_market", url: legacyUrl, city: "Москва" }, browserIO(card(1200, { wareId: liveWare }), legacyUrl));
+  expect(result.status).toBe("ok");
+  if (result.status === "ok") expect(result.offer).toMatchObject({ offerId: liveWare, priceKopecks: 120000 });
+});
+for (const arrival of [
+  `${origin}/card/cable/123?wareId=${liveWare}`,
+  `${origin}/card/cable/123?wareId=${liveWare}&nid=999`,
+  `${origin}/card/cable/123?wareId=Zbcdefghijklmnopqr_-12&nid=456`,
+]) test(`обратный alias не теряет параметры или идентичность ${arrival}`, async () => {
+  const result = await readMarketCard({ source: "yandex_market", url: liveUrl, city: "Москва" }, browserIO("", arrival, { requestedUrl: liveUrl, nodes: liveView() }));
+  expect(result.status).not.toBe("ok");
+});
+for (const script of [
+  '<!DOCTYPE html><script>if(a<e.length&&n>0){};if(j<i.length&&m>1){}</script>',
+  '<!-- <script><dialog open></dialog></script> --><script>if(a<e.length&&n>0){}</script>',
+  '<script>const template = \'<dialog open></dialog><div role="dialog"></div>\';</script>',
+  '<script>const template = \'<form action="https://passport.yandex.ru/auth"></form><iframe src="captcha"></iframe>\';</script>',
+  '<script>const marker = "SmartCaptcha";</script>',
+  '<script>const end = "</script-not-a-tag>";if(a<e.length&&n>0){}</ScRiPt >',
+  '<script><!--<script>const template = "<dialog open></dialog>";</script>--></script>',
+]) test(`HTTP raw text не создаёт элементы и сохраняет предложения: ${script}`, async () => {
+  const header = '<header><div><dialog class="template"><header>Город</header></dialog></div></header>';
+  for (const offers of [zone(), patch({
+    productShowPlace: { p: { productId: "123", productSnippetId: "prime-offer1", urls: { direct: url } } },
+    productSnippet: { "prime-offer1": { productPayload: { title: { value: "Кабель" }, cartButton: { price: { valueFmt: "2 200" } } }, baobabPayload: { wareId: "offer1", shopId: "shop1", marketSku: "sku1" } } },
+  })]) {
+    const result = await searchMarket(query, 1, { ...http(script + header + offers), async readPage() { throw new Error("HTTP-предложения не требуют DOM"); } });
+    expect(result.status).toBe("candidates");
+    expect(result.offers[0]).toMatchObject({ url, offerId: "offer1", priceKopecks: 220000 });
+  }
+});
+for (const [suffix, reason] of [
+  ['<dialog open></dialog>', 'dialog'],
+  ['<div role="&#100;ialog"></div>', 'dialog'],
+  ['<form action="https://passport.yandex.ru/auth"></form>', 'login'],
+  ['<iframe src="captcha"></iframe>', 'captcha'],
+] as const) test(`реальный ${reason} сразу после script сохраняет остановку`, async () => {
+  for (const script of ['<script>if(a<e.length&&n>0){}</script>', '<script>const end = "</script>', '<script><!--<script>ignored</script>--></script>']) {
+    const result = await searchMarket(query, 1, { ...http(script + suffix + zone()), async readPage() { throw new Error("После HTTP-остановки DOM запрещён"); } });
+    expect(result.status).toBe("manual_check");
+    expect(result.reasons).toEqual([reason]);
+    expect(result.offers).toEqual([]);
+  }
+});
+for (const marker of ['<!-->', '<!--->']) test(`перекрывающийся script маркер ${marker} не скрывает настоящий диалог`, async () => {
+  for (const prefix of ['', '<!--text', '<!--<script>']) {
+    for (const dialog of ['<dialog open></dialog>', '<div role="&#100;ialog"></div>']) {
+      const body = '<script>' + prefix + marker + '<script></script>' + dialog + '</script>' + zone();
+      const result = await searchMarket(query, 1, { ...http(body), async readPage() { throw new Error("После HTTP-диалога DOM запрещён"); } });
+      expect(result.status).toBe("manual_check");
+      expect(result.reasons).toEqual(["dialog"]);
+      expect(result.offers).toEqual([]);
+    }
+  }
+});
+for (const prefix of ['<!-->', '<!--->', '<!-- --!>', '<!unknown <script>>', '<?unknown <script>>']) test(`необычная граница комментария не скрывает настоящий диалог: ${prefix}`, async () => {
+  const result = await searchMarket(query, 1, http(prefix + '<div role="&#100;ialog"></div><!-- --></script>' + zone()));
+  expect(result.status).toBe("manual_check");
+  expect(result.offers).toEqual([]);
+});
+test("script в quoted attribute не скрывает настоящий role после элемента", async () => {
+  const result = await searchMarket(query, 1, http('<div title="<script>"></div><div role="&#100;ialog"></div></script>' + zone()));
+  expect(result.status).toBe("manual_check");
+  expect(result.reasons).toEqual(["dialog"]);
+});
+for (const script of ['<script/>', '<script src="test"/>', '<script title="broken>', '<script>unterminated']) test(`неопределённый script не разрешает выдачу: ${script}`, async () => {
+  const result = await searchMarket(query, 1, http(script + '<div role="&#100;ialog"></div>' + zone()));
+  expect(result.status).toBe("manual_check");
+  expect(result.offers).toEqual([]);
+});
+test("поддельная ссылка внутри script не связывается с соседним snippet", async () => {
+  const body = zone().replace(/<a[\s\S]*?<\/a>/, `<script>const link = '<a href="${url}">';</script>`);
+  const result = await searchMarket(query, 1, http(body));
+  expect(result.offers).toEqual([]);
+});
+test("поддельный noframes внутри script не создаёт SSR предложение", async () => {
+  const result = await searchMarket(query, 1, http('<script>const patch = ' + JSON.stringify(patch({ visibleSearchResult: { main: { total: 0 } } })) + '</script>' + zone()));
+  expect(result.status).toBe("candidates");
+  expect(result.offers[0]?.offerId).toBe("offer1");
 });
 test("опасные прямые ссылки не доходят до транспорта", async () => {
   const io: ShoppingIO = { ...http(""), async readPage() { throw new Error("Недопустимый URL дошёл до браузера"); } };

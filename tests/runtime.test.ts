@@ -42,7 +42,7 @@ function dnsDocument() {
     querySelectorAll: (selector: string) => selector === '[data-product-card]' ? [root] : [],
   };
 }
-function boundary(options: { captcha?: boolean; city?: string; seller?: string | null; dnsCard?: boolean; pauseCard?: string; sku?: string; omit?: readonly string[]; speed?: string; jsonChallenge?: string; color?: boolean } = {}) {
+function boundary(options: { captcha?: boolean; city?: string; seller?: string | null; dnsCard?: boolean; pauseCard?: string; sku?: string; skuFromUrl?: boolean; unrecognizedCards?: readonly string[]; omit?: readonly string[]; speed?: string; jsonChallenge?: string; color?: boolean } = {}) {
   const events: string[] = [];
   const pages = new Map<number, string>();
   let id = 0;
@@ -67,9 +67,10 @@ function boundary(options: { captcha?: boolean; city?: string; seller?: string |
       expect(args.sourcePath).toBeUndefined();
       const location = new URL(pages.get(Number(args.pageId))!);
       const properties = [["Цвет товара", options.color ? "Чёрный" : "Белый"], ["Модель", "C20"], ["Производитель", "Acme"], ["Артикул производителя", "C20"], ["Длина", "20 cm"], ["Стандарт USB", "USB4"], ["Скорость передачи данных", options.speed ?? "40 Gbps"], ["Разъем 1", "USB-C штекер"], ["Разъем 2", "USB-C штекер"]].filter(([name]) => !options.omit?.includes(name)).map(([name, value]) => ({ name, values: [value] }));
+      const sku = options.sku ?? (options.skuFromUrl ? location.pathname.match(/(\d+)\/$/)?.[1] : "123");
       const widgetStates = {
-        "webProductHeading-1": { sku: options.sku ?? "123", title: "Acme C20", seller: options.seller === null ? {} : { sellerId: options.seller ?? "s" } },
-        "webSale-1": { offer: { offerId: "o", isAvailable: true }, cellTrackingInfo: { product: { sku: options.sku ?? "123" } } },
+        "webProductHeading-1": { sku, title: "Acme C20", seller: options.seller === null ? {} : { sellerId: options.seller ?? "s" } },
+        "webSale-1": { offer: { offerId: "o", isAvailable: true }, cellTrackingInfo: { product: { sku } } },
         "webPrice-1": { price: "1000 ₽", isAvailable: true },
         "webShortCharacteristics-1": { characteristics: properties },
       };
@@ -80,8 +81,8 @@ function boundary(options: { captcha?: boolean; city?: string; seller?: string |
           return null;
         },
         querySelectorAll: (selector: string) => {
-          if (selector === '[data-role="items-count"]') return [{ textContent: "Ничего не найдено", closest: () => null }];
-          if (selector === 'script[type="application/json"]') return [{ textContent: JSON.stringify({ widgetStates, error: options.jsonChallenge, location: { current: { city: options.city ?? "Москва" } } }) }];
+          if (selector.split(",").some(part => part.trim() === '[data-role="items-count"]')) return [{ textContent: "Ничего не найдено", closest: () => null, matches: (selector: string) => selector === '[data-role="items-count"]' }];
+          if (selector === 'script[type="application/json"]') return [{ textContent: JSON.stringify({ widgetStates: options.unrecognizedCards?.includes(location.href) ? {} : widgetStates, error: options.jsonChallenge, location: { current: { city: options.city ?? "Москва" } } }) }];
           if (selector.includes("webAddToCart")) return [{ innerText: "В корзину", getClientRects: () => [{}], closest: () => null, parentElement: null }];
           return [];
         },
@@ -116,6 +117,60 @@ test("threeSources: каждый источник получает явный о
   expect(result.coverage.every(item => item.status === "empty" && item.pages === 1)).toBe(true);
   expect(result.coverage.flatMap(item => item.reasons)).toEqual([]);
 });
+test("закрытый HTTP header шаблон Маркета сохраняет кандидатов и продолжает следующий магазин", async () => {
+  const b = boundary();
+  const marketUrl = "https://market.yandex.ru/card/cable/123?sku=sku1&wareId=offer1&uniqueId=shop1";
+  const requests: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const address = String(input);
+    requests.push(address);
+    if (address.startsWith("https://market.yandex.ru/search?")) return new Response('<script>if(a<e.length&&n>0){};if(j<i.length&&m>1){}</script><header data-zone-name="header"><div><dialog class="template" aria-labelledby="label"><header>Город</header><span id="label">Выбор города</span></dialog></div></header><noframes data-apiary="patch">' + JSON.stringify({ collections: {
+      productShowPlace: { p: { productId: "123", productSnippetId: "prime-offer1", urls: { direct: marketUrl } } },
+      productSnippet: { "prime-offer1": { productPayload: { title: { value: "Кабель" }, cartButton: { price: { valueFmt: "2 300" } } }, baobabPayload: { wareId: "offer1", shopId: "shop1", marketSku: "sku1" } } },
+      visibleSearchResult: { r: { hasNextPage: false } },
+    } }) + '</noframes>');
+    if (address.startsWith("https://www.ozon.ru/api/composer-api.bx/page/json/v2?url=")) return new Response(JSON.stringify({ widgetStates: { "tileGridDesktop-1": { items: [] } } }));
+    throw new Error("Неожиданный HTTP-адрес");
+  }) as typeof fetch;
+  const result = await runShopping(b.tool, { ...query, sources: ["yandex_market", "ozon"] });
+  expect(result.state).toBe("complete");
+  expect(result.coverage[0]).toMatchObject({ source: "yandex_market", candidates: 1, checkedCards: 1 });
+  expect(result.coverage[1]).toMatchObject({ source: "ozon", status: "empty", pages: 1 });
+  expect(result.comparison.offers[0]?.offer.url).toBe(marketUrl);
+  expect(requests.some(address => address.startsWith("https://www.ozon.ru/"))).toBe(true);
+});
+for (const dialog of ['<dialog open></dialog>', '<div role="&#100;ialog"></div>']) test(`настоящий HTTP диалог после script останавливает runtime: ${dialog}`, async () => {
+  const b = boundary();
+  const requests: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    requests.push(String(input));
+    return new Response('<script>if(a<e.length&&n>0){}</script>' + dialog + '<noframes data-apiary="patch">' + JSON.stringify({ collections: { visibleSearchResult: { v: { total: 0 } } } }) + '</noframes>');
+  }) as typeof fetch;
+  const result = await runShopping(b.tool, { ...query, sources: ["yandex_market", "ozon"] });
+  expect(result.state).toBe("stopped");
+  expect(result.coverage[0]?.status).toBe("manual_check");
+  expect(result.coverage[0]?.reasons).toContain("dialog");
+  expect(result.coverage[1]?.pages).toBe(0);
+  expect(result.comparison.offers).toEqual([]);
+  expect(requests).toHaveLength(1);
+  expect(b.events).toEqual([]);
+});
+for (const marker of ['<!-->', '<!--->']) test(`перекрывающийся script маркер ${marker} сохраняет остановку runtime`, async () => {
+  const b = boundary();
+  const requests: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    requests.push(String(input));
+    return new Response('<script>' + marker + '<script></script><dialog open></dialog></script><noframes data-apiary="patch">' + JSON.stringify({ collections: { visibleSearchResult: { v: { total: 0 } } } }) + '</noframes>');
+  }) as typeof fetch;
+  const result = await runShopping(b.tool, { ...query, sources: ["yandex_market", "ozon"] });
+  expect(result.state).toBe("stopped");
+  expect(result.coverage[0]?.status).toBe("manual_check");
+  expect(result.coverage[0]?.reasons).toContain("dialog");
+  expect(result.coverage[1]?.pages).toBe(0);
+  expect(result.comparison.offers).toEqual([]);
+  expect(requests).toHaveLength(1);
+  expect(b.events).toEqual([]);
+});
 test("singleLink: реальные адаптеры и сериализованный скрипт подтверждают точный вариант", async () => {
   const b = boundary();
   const result = await runShopping(b.tool, direct);
@@ -146,6 +201,41 @@ for (const [name, options, seller] of [
   const result = await withPublic(() => runShopping(b.tool, { ...query, sources: ["ozon"], variantRequirements: direct.variantRequirements }), 1, false, { seller });
   expect(result.comparison.offers.length).toBe(1);
   expect(result.comparison.available).toEqual([]);
+});
+for (const unreadableSku of ["123", "124"]) test(`читаемая карточка сохраняет охват кандидатов при нераспознанной карточке ${unreadableSku}`, async () => {
+  const unreadableUrl = `https://www.ozon.ru/product/cable-${unreadableSku}/`;
+  const b = boundary({ skuFromUrl: true, unrecognizedCards: [unreadableUrl] });
+  const result = await withPublic(() => runShopping(b.tool, { ...query, sources: ["ozon"] }), 2, false, { seller: "s" });
+  expect(result.state).toBe("complete");
+  expect(result.coverage[0]).toMatchObject({ status: "candidates", candidates: 2, checkedCards: 2 });
+  expect(result.comparison.available.map(item => item.offer.sku)).toEqual([unreadableSku === "123" ? "124" : "123"]);
+  const failed = result.comparison.offers.find(item => item.offer.sku === unreadableSku);
+  expect(failed).toMatchObject({ status: "insufficient_data", proof: null, offer: { url: unreadableUrl, priceKopecks: null, city: null, inStock: null, orderable: null } });
+  expect(failed?.reasons.join(" ")).toContain("unknown_card");
+  expect(result.coverage[0]?.reasons.join(" ")).toContain(unreadableUrl);
+  expect(result.coverage[0]?.reasons.join(" ")).toContain("unknown_card");
+});
+test("только нераспознанные карточки сохраняют явный сбой охвата и неизвестные условия", async () => {
+  const b = boundary({ unrecognizedCards: ["https://www.ozon.ru/product/cable-123/", "https://www.ozon.ru/product/cable-124/"] });
+  const result = await withPublic(() => runShopping(b.tool, { ...query, sources: ["ozon"] }), 2, false, { seller: "s" });
+  expect(result.coverage[0]).toMatchObject({ status: "unrecognized", candidates: 2, checkedCards: 2 });
+  expect(result.comparison.available).toEqual([]);
+  expect(result.comparison.offers.map(item => [item.status, item.offer.priceKopecks])).toEqual([["insufficient_data", null], ["insufficient_data", null]]);
+});
+for (const emptySecond of [true, false]) test(`вторая страница не скрывает сбой всех карточек: ${emptySecond ? "пустая выдача" : "дубликаты"}`, async () => {
+  const b = boundary({ unrecognizedCards: ["https://www.ozon.ru/product/cable-123/", "https://www.ozon.ru/product/cable-124/"] });
+  const result = await withPublic(() => runShopping(b.tool, { ...query, sources: ["ozon"] }), 2, true, { seller: "s", emptySecond });
+  expect(result.state).toBe("complete");
+  expect(result.coverage[0]).toMatchObject({ status: "unrecognized", pages: 2, checkedCards: 2 });
+  expect(result.comparison.available).toEqual([]);
+  expect(result.comparison.offers.map(item => [item.offer.sku, item.status, item.offer.priceKopecks])).toEqual([["123", "insufficient_data", null], ["124", "insufficient_data", null]]);
+  expect(result.coverage[0]?.reasons.join(" ")).toContain("unknown_card");
+});
+test("нераспознанная прямая ссылка не становится успешным охватом", async () => {
+  const result = await runShopping(boundary({ unrecognizedCards: [direct.url!] }).tool, direct);
+  expect(result.coverage[0]).toMatchObject({ status: "unrecognized", pages: 0, candidates: 1, checkedCards: 1 });
+  expect(result.comparison.offers).toEqual([]);
+  expect(result.coverage[0]?.reasons.join(" ")).toContain("unknown_card");
 });
 test("пустая вторая страница не отменяет кандидатов первой страницы", async () => {
   const b = boundary();

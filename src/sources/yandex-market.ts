@@ -26,10 +26,12 @@ const MARKET_EXTRACTOR = String.raw`function () {
       if (!/^\/(?:product--[\p{L}\p{N}_-]{1,200}\/\d{1,20}|(?:card|product)\/[\p{L}\p{N}_-]{1,200}\/\d{1,20}|product\/\d{1,20})\/?$/u.test(decodeURIComponent(url.pathname))) return null;
       const seen = new Set();
       for (const [key, val] of [...url.searchParams]) {
-        if (!["sku", "uniqueId", "offerid", "wareId", "nid"].includes(key)) { url.searchParams.delete(key); continue; }
-        if (seen.has(key) || !id(val)) return null;
+        if (!["sku", "uniqueId", "offerid", "wareId", "nid", "do-waremd5"].includes(key)) { url.searchParams.delete(key); continue; }
+        if (seen.has(key) || !id(val) || (key === "do-waremd5" && !/^[A-Za-z0-9_-]{22}$/.test(val))) return null;
         seen.add(key);
       }
+      const offerIds = ["wareId", "offerid", "do-waremd5"].map(key => url.searchParams.get(key)).filter(value => value !== null);
+      if (new Set(offerIds).size > 1) return null;
       url.hash = "";
       return url.href;
     } catch { return null; }
@@ -41,7 +43,21 @@ const MARKET_EXTRACTOR = String.raw`function () {
   const body = document.body?.innerText || "";
   if (/SmartCaptcha|\/showcaptcha|checkbox_captcha/.test(body) || document.querySelector('iframe[src*="captcha"], form[action*="showcaptcha"], .CheckboxCaptcha')) return finish("captcha", {});
   if (document.querySelector('form[action*="passport.yandex"], [data-zone-name="login"]')) return finish("login", {});
-  if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return finish("dialog", {});
+  for (const dialog of document.querySelectorAll('dialog, [role="dialog"], [role="alertdialog"]')) {
+    let hidden = false;
+    try {
+      const role = dialog.getAttribute("role");
+      const modal = dialog.getAttribute("aria-modal");
+      const native = dialog.matches?.("dialog") === true;
+      const hiddenRoleTemplate = role === "dialog" && [null, "false"].includes(modal) && !native;
+      const closedNativeTemplate = native && role === null && modal === null && dialog.open === false &&
+        dialog.matches(":modal") === false && !!dialog.closest?.("header") &&
+        typeof dialog.getClientRects === "function" && dialog.getClientRects().length === 0;
+      hidden = (hiddenRoleTemplate || closedNativeTemplate) && typeof dialog.checkVisibility === "function" &&
+        dialog.checkVisibility({ opacityProperty: true, visibilityProperty: true }) === false;
+    } catch { /* Неопределённое состояние диалога останавливает чтение */ }
+    if (!hidden) return finish("dialog", {});
+  }
   const merged = Object.create(null);
   let searchCollections = null;
   let score = 0;
@@ -65,6 +81,8 @@ const MARKET_EXTRACTOR = String.raw`function () {
   const add = (row, rawUrl) => {
     const url = safeUrl(rawUrl);
     if (!url || !text(row.title)) return;
+    const ware = new URL(url).searchParams.get("do-waremd5");
+    if (ware !== null && id(row.offerId) !== ware) return;
     const normalized = {
       url, title: text(row.title), productId: id(row.productId), sku: id(row.sku), sellerId: id(row.sellerId), offerId: id(row.offerId),
       model: text(row.model), manufacturer: text(row.manufacturer), article: text(row.article), variant: text(row.variant),
@@ -105,7 +123,7 @@ const MARKET_EXTRACTOR = String.raw`function () {
       const vendor = obj(obj(collections.vendor)[offer.vendorId]);
       add({
         productId: place.productId, sku: offer.skuId ?? baobab.marketSku, offerId: baobab.wareId ?? offer.wareId ?? offer.id,
-        sellerId: offer.supplierId ?? baobab.shopId, title: obj(payload.title).value ?? obj(product.titles).raw ?? obj(offer.titles).raw,
+        sellerId: offer.supplierId ?? baobab.supplierId ?? baobab.shopId, title: obj(payload.title).value ?? obj(product.titles).raw ?? obj(offer.titles).raw,
         manufacturer: vendor.name, model: product.model, article: offer.article, variant: offer.variant,
         priceKopecks: money(rawPrice), conditionalPrice: conditional(obj(obj(obj(payload.price).actualPrice).amount).intPart ?? obj(additional(baobab, "yaBank")).priceValue),
         inStock: obj(offer.delivery).inStock,
@@ -121,12 +139,74 @@ const MARKET_EXTRACTOR = String.raw`function () {
       if (discount) price = money(discount.priceValue);
       else if (!badged) price = money(payload.price);
       add({
-        productId: payload.oskuId ?? payload.modelId, sku: payload.marketSku, sellerId: payload.shopId ?? payload.supplierId,
+        productId: payload.oskuId ?? payload.modelId, sku: payload.marketSku, sellerId: payload.supplierId ?? payload.shopId,
         offerId: payload.wareId, title: payload.title, priceKopecks: price,
         conditionalPrice: conditional(obj(additional(payload, "yaBank")).priceValue), inStock: payload.isAvailable,
       }, node.querySelector('a[href]')?.getAttribute("href"));
     }
     return finish("ok", { status: offers.length ? "candidates" : "unrecognized", offers, hasNextPage: visible.length === 1 && visible[0].hasNextPage === true });
+  }
+  const address = new URL(location.href);
+  const ware = address.searchParams.get("do-waremd5") ?? address.searchParams.get("wareId") ?? address.searchParams.get("offerid");
+  const primaryActions = document.querySelectorAll('[data-auto="default-offer-actions"]');
+  if (address.searchParams.has("do-waremd5") || primaryActions.length) {
+    const unknown = () => finish("ok", { status: "unrecognized", offers: [], hasNextPage: false });
+    if (ware === null || !/^[A-Za-z0-9_-]{22}$/.test(ware) || safeUrl(location.href) !== address.href) return unknown();
+    const products = [];
+    for (const node of document.querySelectorAll('script[type="application/ld+json"]')) {
+      let data;
+      try { data = JSON.parse(node.textContent || ""); } catch { continue; }
+      for (const row of Array.isArray(data) ? data : [data, ...list(obj(data)["@graph"])]) {
+        if (obj(row)["@type"] === "Product") products.push(row);
+      }
+    }
+    if (products.length !== 1) return unknown();
+    const product = products[0];
+    const sale = obj(product.offers);
+    const sku = id(product.sku);
+    const saleUrl = safeUrl(sale.url);
+    const saleAddress = saleUrl ? new URL(saleUrl) : null;
+    if (!sku || !text(product.name) || !saleAddress || saleAddress.pathname !== address.pathname) return unknown();
+    const primary = [];
+    for (const actions of primaryActions) {
+      const snippet = actions.closest('[data-zone-name="productSnippet"]');
+      if (!snippet) continue;
+      let payload;
+      try { payload = obj(JSON.parse(snippet.getAttribute("data-zone-data") || "")); } catch { continue; }
+      if (id(payload.wareId) !== ware || id(payload.marketSku) !== sku) return unknown();
+      const productId = address.pathname.match(/\/(\d+)\/?$/)?.[1];
+      const sellerId = id(payload.supplierId ?? payload.shopId);
+      if (!sellerId || (payload.oskuId != null && id(payload.oskuId) !== productId)) return unknown();
+      const saleIdentity = { sku, uniqueId: sellerId, wareId: ware, offerid: ware, "do-waremd5": ware, nid: address.searchParams.get("nid") };
+      if ([...saleAddress.searchParams].some(([key, value]) => saleIdentity[key] !== value)) return unknown();
+      if ([['sku', sku], ['uniqueId', sellerId], ['wareId', ware], ['offerid', ware]].some(([key, value]) => address.searchParams.has(key) && address.searchParams.get(key) !== value)) return unknown();
+      const rolePrice = role => {
+        const rows = list(payload.additionalPrices).filter(entry => obj(entry).priceType === role);
+        return rows.length === 1 ? money(obj(rows[0]).priceValue) : null;
+      };
+      // JSON-LD описывает товар, но его цена и наличие не привязаны к продавцу
+      const priceKopecks = rolePrice("withDiscount");
+      const pay = rolePrice("yaBank");
+      const buttons = [...actions.querySelectorAll('button[data-auto="default-offer-buy-now-button"]')].filter(button => /^(?:Купить сейчас|В корзину|Купить)$/u.test(text(button.textContent)?.trim() || ""));
+      let orderable = null;
+      if (buttons.length === 1) {
+        const button = buttons[0];
+        orderable = typeof button.checkVisibility === "function" && button.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true }) && !button.matches(":disabled") && !button.closest('[inert], [aria-disabled="true"], [aria-hidden="true"]');
+      }
+      primary.push({ productId, sku, sellerId, offerId: ware, title: product.name, manufacturer: obj(product.brand).name ?? text(product.brand), priceKopecks, conditionalPrice: pay === null ? null : { kopecks: pay, condition: "Оплата Яндекс Пэй" }, orderable });
+    }
+    if (!primary.length) return unknown();
+    const selected = primary[0];
+    const identity = row => JSON.stringify([row.productId, row.sku, row.sellerId, row.offerId, row.priceKopecks, row.conditionalPrice]);
+    if (primary.some(row => identity(row) !== identity(selected))) return unknown();
+    selected.orderable = primary.some(row => row.orderable === true) ? true : selected.orderable;
+    const regions = [];
+    for (const node of document.querySelectorAll('[data-zone-name="deliveryPoint"]')) {
+      try { regions.push(obj(JSON.parse(node.getAttribute("data-zone-data") || "")).regionId); } catch { regions.push(null); }
+    }
+    selected.city = regions.length && regions.every(region => region === 213) ? "Москва" : null;
+    add(selected, location.href);
+    return finish("ok", { status: offers.length ? "candidates" : "unrecognized", offers, hasNextPage: false });
   }
   const identify = row => {
     const baobab = obj(row.baobab);
@@ -137,7 +217,6 @@ const MARKET_EXTRACTOR = String.raw`function () {
     };
   };
   const identities = Object.values(obj(merged.allPrices)).filter(value => Object.keys(obj(value)).length).map(identify);
-  const address = new URL(location.href);
   const expected = {
     productId: address.pathname.match(/\/(\d+)\/?$/)?.[1], sku: address.searchParams.get("sku"),
     sellerId: address.searchParams.get("uniqueId"), offerId: address.searchParams.get("wareId") ?? address.searchParams.get("offerid"),
@@ -249,19 +328,134 @@ function listing(fields: unknown, page: number, checkedAt: string): Listing {
 }
 
 function unescapeAttribute(value: string): string {
-  return value.replace(/&(?:quot|apos|amp|lt|gt|#\d+|#x[\da-f]+);/gi, entity => {
-    const named: Record<string, string> = { "&quot;": '"', "&apos;": "'", "&amp;": "&", "&lt;": "<", "&gt;": ">" };
-    if (named[entity]) return named[entity];
-    const hex = entity.toLowerCase().startsWith("&#x");
-    const code = parseInt(entity.slice(hex ? 3 : 2, -1), hex ? 16 : 10);
-    return code <= 0x10ffff && code >= 0 ? String.fromCodePoint(code) : entity;
+  return value.replace(/&(?:(?:quot|apos|amp|lt|gt|Tab|NewLine);|#(?:x[\da-f]+|\d+);?)/gi, entity => {
+    const named: Record<string, string> = { "&quot;": '"', "&apos;": "'", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&tab;": "\t", "&newline;": "\n" };
+    const normalized = entity.toLowerCase();
+    if (named[normalized]) return named[normalized];
+    const hex = normalized.startsWith("&#x");
+    const code = parseInt(entity.slice(hex ? 3 : 2), hex ? 16 : 10);
+    if (code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return "\ufffd";
+    return String.fromCodePoint(code);
   });
 }
 
+// HTTP не доказывает видимость DOM: разрешён только структурно закрытый header-шаблон
+function httpDialogBlocked(tags: RegExpMatchArray[]): boolean {
+  const stack: string[] = [];
+  const voidTags: Record<string, true> = { area: true, base: true, br: true, col: true, embed: true, hr: true, img: true, input: true, link: true, meta: true, param: true, source: true, track: true, wbr: true };
+  let sawDialog = false;
+  for (const [tag] of tags) {
+    const opening = tag.match(/^<\/?([a-z][\w-]*)/i)!;
+    const name = opening[1].toLowerCase();
+    const closing = tag.startsWith("</");
+    const attributes = new Map<string, string | null>();
+    let rest = tag.slice(opening[0].length, -1);
+    if (closing && rest.trim()) return true;
+    if (!closing) {
+      while (rest.trim() && rest.trim() !== "/") {
+        const attribute = rest.match(/^\s+([^\s=<>/'"]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s<>`'"]+)))?/);
+        if (!attribute) return true;
+        const key = attribute[1].toLowerCase();
+        if (attributes.has(key)) return true;
+        attributes.set(key, attribute[2] ?? attribute[3] ?? attribute[4] ?? null);
+        rest = rest.slice(attribute[0].length);
+      }
+      if (attributes.has("role")) {
+        const role = unescapeAttribute(attributes.get("role") ?? "").toLowerCase().trim();
+        const tokens = role.split(/[\t\n\f\r ]+/);
+        if (tokens.some(token => !/^[a-z][a-z0-9-]*$/.test(token) || token === "dialog" || token === "alertdialog")) return true;
+      }
+    }
+    if (name === "dialog" && !closing) {
+      sawDialog = true;
+      if (!stack.includes("header") || stack.includes("dialog") || /\/\s*>$/.test(tag)) return true;
+      if ([...attributes.keys()].some(key => !["class", "aria-labelledby"].includes(key))) return true;
+      if ([...attributes.values()].some(value => value === null)) return true;
+    }
+    if (closing) {
+      if (name === "dialog" && stack.at(-1) !== "dialog") return true;
+      if (stack.length) {
+        if (stack.at(-1) !== name) return true;
+        stack.pop();
+      }
+    } else if (name === "header" || stack.length) {
+      if (name === "header" && stack.length && stack.at(-1) !== "dialog") return true;
+      if (!Object.hasOwn(voidTags, name)) stack.push(name);
+    }
+  }
+  return sawDialog && stack.length !== 0;
+}
+
+// Script закрывается по правилам HTML, даже если закрывающий тег оказался в JS-строке
+function rawTextEnd(html: string, start: number, name: string): number {
+  const boundary = name === "script" ? /<!--|-->|<\/?script(?=[\t\n\f\r />])/gi : new RegExp(`</${name}(?=[\\t\\n\\f\\r />])`, "gi");
+  boundary.lastIndex = start;
+  let state: "normal" | "escaped" | "double" = "normal";
+  for (let match = boundary.exec(html); match; match = boundary.exec(html)) {
+    const token = match[0].toLowerCase();
+    if (name !== "script") return match.index;
+    if (token === "<!--") {
+      if (state === "normal") state = "escaped";
+      // Дефисы также начинают перекрывающееся --> в <!--> и <!--->
+      boundary.lastIndex = match.index + 2;
+    } else if (token === "-->") state = "normal";
+    else if (token === "<script" && state === "escaped") state = "double";
+    else if (token === "</script") {
+      if (state !== "double") return match.index;
+      state = "escaped";
+    }
+  }
+  return -1;
+}
+
 function htmlDocument(html: string) {
-  const patches = [...html.matchAll(/<noframes\b[^>]*data-apiary=["']patch["'][^>]*>([\s\S]*?)<\/noframes>/gi)].map(match => ({ textContent: match[1] }));
+  const patches: { textContent: string }[] = [];
   const zones: { getAttribute(name: string): string | null; querySelector(selector: string): unknown }[] = [];
-  const tags = [...html.matchAll(/<\/?[A-Za-z][^<>"']*(?:(?:"[^"]*"|'[^']*')[^<>"']*)*>/g)];
+  const tags: RegExpMatchArray[] = [];
+  const tagPattern = /<\/?[A-Za-z][^<>"']*(?:(?:"[^"]*"|'[^']*')[^<>"']*)*>/y;
+  const text: string[] = [];
+  let cursor = 0;
+  let malformed = false;
+  while (cursor < html.length) {
+    const start = html.indexOf("<", cursor);
+    if (start < 0) { text.push(html.slice(cursor)); break; }
+    text.push(html.slice(cursor, start));
+    if (html.startsWith("<!--", start)) {
+      const abrupt = html.slice(start + 4, start + 6).match(/^(?:>|->)/);
+      if (abrupt) { cursor = start + 4 + abrupt[0].length; continue; }
+      const endPattern = /--!?>/g;
+      endPattern.lastIndex = start + 4;
+      const end = endPattern.exec(html);
+      if (!end) { malformed = true; break; }
+      cursor = endPattern.lastIndex;
+      continue;
+    }
+    if (/^<[!?]/.test(html.slice(start, start + 2))) {
+      const doctype = html.slice(start).match(/^<!doctype\s+html\s*>/i);
+      if (!doctype) { malformed = true; break; }
+      cursor = start + doctype[0].length;
+      continue;
+    }
+    tagPattern.lastIndex = start;
+    const tag = tagPattern.exec(html);
+    if (!tag) {
+      if (/^<\/?[a-z]/i.test(html.slice(start, start + 3))) { malformed = true; break; }
+      text.push("<");
+      cursor = start + 1;
+      continue;
+    }
+    tags.push(tag);
+    text.push(tag[0]);
+    cursor = tagPattern.lastIndex;
+    const name = tag[0].match(/^<([a-z][\w-]*)(?=[\t\n\f\r />])/i)?.[1].toLowerCase();
+    if (!name || !["script", "style", "noframes", "iframe", "noembed", "xmp", "textarea", "title"].includes(name)) continue;
+    // В HTML завершающий слеш не закрывает raw-text элемент, поэтому неоднозначность запрещена
+    if (/\/\s*>$/.test(tag[0])) { malformed = true; break; }
+    const end = rawTextEnd(html, cursor, name);
+    if (end < 0) { malformed = true; break; }
+    if (name === "noframes" && /\bdata-apiary=["']patch["']/i.test(tag[0])) patches.push({ textContent: html.slice(cursor, end) });
+    cursor = end;
+  }
   const attribute = (tag: string, name: string) => {
     const match = tag.match(new RegExp(`\\b${name}\\s*=\\s*(["'])([\\s\\S]*?)\\1`, "i"));
     return match ? unescapeAttribute(match[2]) : null;
@@ -285,11 +479,11 @@ function htmlDocument(html: string) {
     zones.push({ getAttribute: name => attribute(tag, name), querySelector: () => href === null ? null : { getAttribute: () => href } });
   }
   return {
-    body: { innerText: html },
+    dialogBlocked: malformed || httpDialogBlocked(tags),
+    body: { innerText: text.join("") },
     querySelector(selector: string) {
       const found = tags.some(([tag]) => {
         if (selector.includes("passport.yandex")) return (/^<form\b/i.test(tag) && (attribute(tag, "action") ?? "").includes("passport.yandex")) || attribute(tag, "data-zone-name") === "login";
-        if (selector.includes('role="dialog"')) return ["dialog", "alertdialog"].includes(attribute(tag, "role") ?? "");
         return (/^<iframe\b/i.test(tag) && (attribute(tag, "src") ?? "").includes("captcha")) || (/^<form\b/i.test(tag) && (attribute(tag, "action") ?? "").includes("showcaptcha")) || /(?:^|\s)CheckboxCaptcha(?:\s|$)/.test(attribute(tag, "class") ?? "");
       });
       return found ? {} : null;
@@ -313,8 +507,10 @@ export async function searchMarket(query: Query, page: number, io: ShoppingIO): 
   const response = await io.readPublic({ source: "yandex_market", operation: "search", url: url.href });
   if (response.status !== "ok") return { ...base, status: response.status, reasons: [response.reason] };
   if (response.url !== url.href) return { ...base, status: "blocked", reasons: ["redirect"] };
-  const payload = extract(htmlDocument(response.body), url);
+  const document = htmlDocument(response.body);
+  const payload = extract(document, url);
   if (payload.status !== "ok") return { ...base, status: "manual_check", reasons: [payload.status] };
+  if (document.dialogBlocked) return { ...base, status: "manual_check", reasons: ["dialog"] };
   const parsed = listing(payload.data, page, response.checkedAt);
   if (parsed.status !== "unrecognized") return parsed;
   const request: PageRead<Listing> = { source: "yandex_market", operation: "search", url: url.href, extractor: MARKET_EXTRACTOR, decode: fields => listing(fields, page, new Date().toISOString()) };
@@ -338,8 +534,24 @@ export async function readMarketCard(ref: OfferRef, io: ShoppingIO): Promise<Car
         { productId: ref.productId, sku: ref.sku, sellerId: ref.sellerId, offerId: ref.offerId, variant: ref.variant },
         { productId: url.pathname.match(/\/(\d+)\/?$/)?.[1], sku: url.searchParams.get("sku"), sellerId: url.searchParams.get("uniqueId"), offerId: url.searchParams.get("wareId") },
         { offerId: url.searchParams.get("offerid") },
+        { offerId: url.searchParams.get("do-waremd5") },
       ];
-      if (offer.url !== url.href || identities.some(identity => Object.entries(identity).some(([key, value]) => value != null && value !== offer[key as keyof Offer]))) return { status: "unrecognized", reason: "offer_identity_mismatch" };
+      if (identities.some(identity => Object.entries(identity).some(([key, value]) => value != null && value !== offer[key as keyof Offer]))) return { status: "unrecognized", reason: "offer_identity_mismatch" };
+      if (offer.url !== url.href) {
+        const arrival = new URL(offer.url);
+        const aliases = ["wareId", "offerid", "do-waremd5"];
+        const requestedOffer = aliases.map(key => url.searchParams.get(key)).find(value => value !== null) ?? ref.offerId;
+        const sameRequested = [...url.searchParams].every(([key, value]) => aliases.includes(key) ? value === offer.offerId : arrival.searchParams.get(key) === value);
+        const sameArrival = [...arrival.searchParams].every(([key, value]) => {
+          if (aliases.includes(key) && value !== offer.offerId) return false;
+          if (url.searchParams.has(key)) return true;
+          return key === "nid" || ((key === "do-waremd5" || key === "wareId") && requestedOffer != null && value === requestedOffer);
+        });
+        if (arrival.origin !== url.origin || arrival.pathname !== url.pathname || !sameRequested || !sameArrival) return { status: "unrecognized", reason: "offer_identity_mismatch" };
+      }
+      // Канонизация прибытия не меняет ссылку выбранного пользователем оффера
+      offer.url = url.href;
+      for (const evidence of offer.evidence) evidence.url = url.href;
       return { status: "ok", offer };
     },
   };
