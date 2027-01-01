@@ -1,0 +1,213 @@
+import { readAddress } from "./http.ts";
+import type { PageData, PageIdentity, PageRead, PageResult, PausedPage, StopReason, Tool } from "./types.ts";
+
+type RecordValue = Record<string, unknown>;
+const object = (value: unknown): value is RecordValue => value !== null && typeof value === "object" && !Array.isArray(value);
+const toolName = (name: string) => `mcp__chrome_devtools_${name}`;
+class Stop extends Error {
+  constructor(readonly reason: StopReason) { super(reason); }
+}
+const stop = (reason: StopReason): never => { throw new Stop(reason); };
+const temporary = new WeakMap<Tool, Set<string>>();
+const pausedDocuments = new WeakMap<PageRead, string>();
+const identityKey = (identity: PageIdentity) => `${identity.browserGeneration}:${identity.targetId}:${identity.pageId}`;
+const releaseKeys = ["upstreamVersion", "pluginVersion", "sourceCommit", "buildKind"];
+const allowedFields: Record<string, true> = {
+  source: true, status: true, offers: true, page: true, hasNextPage: true, checkedAt: true, reasons: true, evidence: true, offer: true,
+  url: true, title: true, productId: true, sku: true, model: true, manufacturer: true, article: true, variant: true, variantDetails: true,
+  lengthMm: true, speedGbps: true, connectors: true, usb4: true, sellerId: true, offerId: true, city: true, priceKopecks: true,
+  conditionalPrice: true, kopecks: true, condition: true, feeKopecks: true, inStock: true, orderable: true, field: true, value: true,
+  reason: true, guid: true, cityId: true, stores: true, storeId: true, name: true, maxCount: true, maxCountWithWrapped: true,
+  displayCount: true, onOrder: true, storesComplete: true, weeklyPrices: true, week: true, averageKopecks: true, registry: true,
+  resultId: true, searchKey: true,
+};
+
+// Сырые ответы инструмента и неизвестные поля никогда не покидают транспорт
+function fields(value: unknown, depth = 0): unknown {
+  if (depth > 12) stop("unsupported");
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") { if (!Number.isFinite(value)) stop("unsupported"); return value; }
+  if (typeof value === "string") {
+    if (value.length > 2000 || /[\x00-\x08\x0b-\x1f\x7f]/.test(value)) stop("unsupported");
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (value.length > 500) stop("unsupported");
+    return value.map(item => fields(item, depth + 1));
+  }
+  if (!object(value)) stop("unsupported");
+  const result: RecordValue = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (!Object.hasOwn(allowedFields, key)) continue;
+    if (key === "url") {
+      if (typeof item !== "string") stop("unsupported");
+      let safe: URL | null = null;
+      for (const source of ["dns", "ozon", "yandex_market", "usb_if", "thunderbolt"] as const) {
+        for (const operation of ["search", "card", "certification", "dns_details"] as const) {
+          safe = readAddress({ source, operation, url: item } as PageRead);
+          if (safe) break;
+        }
+        if (safe) break;
+      }
+      if (!safe) stop("unsupported");
+      safe.hash = "";
+      result[key] = safe.href;
+    } else result[key] = fields(item, depth + 1);
+  }
+  return result;
+}
+
+export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T>): Promise<PageResult<T>> {
+  let operation = "get_server_version";
+  let evidenceUrl = "";
+  try {
+    const url = readAddress(input);
+    if (!url || typeof input.extractor !== "string" || !input.extractor.trim() || input.extractor.length > 100_000 || typeof input.decode !== "function") stop("unsupported");
+    evidenceUrl = `${url.origin}${url.pathname}${url.search}`;
+    const request = { ...input, identity: input.identity ? { ...input.identity } : undefined };
+    let identity = request.identity;
+    if (identity && identity.origin !== url.origin) stop("origin_changed");
+    let generation = identity?.browserGeneration;
+    let grants: string[] | undefined;
+    let release: RecordValue | undefined;
+    const required = ["get_server_version", "list_pages", "take_snapshot", "evaluate_script", ...(!identity ? ["new_page", "close_page"] : [])];
+    const available = (name: string) => typeof tool[toolName(name)] === "function" && grants?.includes(toolName(name));
+    async function call(name: string, args: RecordValue = {}) {
+      operation = name;
+      if (typeof tool[toolName(name)] !== "function") stop("unsupported");
+      if (grants && !available(name)) stop("permission_lost");
+      let result: unknown;
+      try { result = await tool[toolName(name)]({ ...args, ...(generation ? { browserGeneration: generation } : {}) }); }
+      catch (error) { if (error instanceof Error && error.name === "AbortError") stop("cancelled"); stop("uncertain_outcome"); }
+      if (!object(result) || !object(result.details) || !object(result.details.structuredContent)) stop("unsupported");
+      const data = result.details.structuredContent;
+      const meta = data.agentBrowser;
+      if (!object(meta) || typeof meta.generation !== "string" || !meta.generation || meta.structured !== true) stop("unsupported");
+      if ((generation && generation !== meta.generation) || data.reconnected === true) stop("generation_changed");
+      generation = meta.generation;
+      if (!Array.isArray(meta.tools) || !meta.tools.every(name => typeof name === "string")) stop("permission_lost");
+      grants = meta.tools as string[];
+      const missing = required.find(name => !available(name));
+      if (missing) { operation = missing; stop("permission_lost"); }
+      if (result.hasError === true || result.isError === true || result.details.isError === true || data.errorCode !== undefined) {
+        if (data.errorCode === "BROWSER_CALL_UNCERTAIN") stop("uncertain_outcome");
+        if (data.errorCode === "CANCELLED") stop("cancelled");
+        stop("denied");
+      }
+      return { data, raw: result.details.rawContent };
+    }
+    async function version() {
+      const { data } = await call("get_server_version");
+      if (
+        typeof data.upstreamVersion !== "string" || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(data.upstreamVersion) ||
+        typeof data.sourceCommit !== "string" || !/^[a-fA-F0-9]{40}$/.test(data.sourceCommit) ||
+        data.pluginVersion !== `${data.upstreamVersion}-y.${data.sourceCommit.slice(0, 7)}` || data.buildKind !== "release"
+      ) stop("unsupported");
+      if (release && releaseKeys.some(key => release![key] !== data[key])) stop("unsupported");
+      release = Object.fromEntries(releaseKeys.map(key => [key, data[key]]));
+      return data;
+    }
+    async function mine() {
+      const { data } = await call("list_pages", { ownership: "mine" });
+      if (data.pages === undefined) return [];
+      if (!Array.isArray(data.pages)) stop("unsupported");
+      return data.pages;
+    }
+    function verify(pages: unknown[]) {
+      if (!identity) stop("target_lost");
+      const matches = pages.filter(page => object(page) && page.targetId === identity!.targetId);
+      if (matches.length !== 1 || !object(matches[0]) || matches[0].id !== identity.pageId) stop("target_lost");
+      const page = matches[0];
+      if (!object(page.ownership) || page.ownership.state !== "self") stop("ownership_lost");
+      if (typeof page.url !== "string") stop("origin_changed");
+      let current: URL;
+      try { current = new URL(page.url); } catch { return stop("origin_changed"); }
+      if (current.origin !== identity.origin) stop("origin_changed");
+      // Любая смена адреса означает новый документ, не повторяем прежнее чтение
+      if (current.href !== url!.href) stop("uncertain_outcome");
+      if (page.dialog !== undefined && page.dialog !== null) stop("uncertain_outcome");
+    }
+    let documentId = pausedDocuments.get(input);
+    async function documentGuard() {
+      verify(await mine());
+      const { data } = await call("take_snapshot", { pageId: identity!.pageId });
+      const root = data.snapshot;
+      if (!object(root) || root.role !== "RootWebArea" || typeof root.id !== "string" || !root.id || typeof root.url !== "string") stop("unsupported");
+      if (new URL(root.url).origin !== identity!.origin) stop("origin_changed");
+      if (documentId !== undefined && root.id !== documentId) stop("uncertain_outcome");
+      documentId = root.id;
+      const pending = [root];
+      while (pending.length) {
+        const node = pending.pop()!;
+        if (node.role === "dialog" || node.role === "alertdialog") stop("uncertain_outcome");
+        if (node !== root && ["RootWebArea", "Iframe", "iframe"].includes(String(node.role))) continue;
+        if (Array.isArray(node.children)) for (const child of node.children) if (object(child)) pending.push(child);
+      }
+      verify(await mine());
+    }
+    const initialVersion = await version();
+    const pages = await mine();
+    if (identity) verify(pages);
+    else {
+      if (!object(initialVersion.agentBrowser) || initialVersion.agentBrowser.background !== true) stop("unsupported");
+      const { data } = await call("new_page", { url: url.href, timeout: 15_000 });
+      const created = data.createdPage;
+      if (!object(created) || !Number.isSafeInteger(created.id) || (created.id as number) < 0 || typeof created.targetId !== "string" || !created.targetId || /[\s\x00-\x1f\x7f]/.test(created.targetId)) stop("target_lost");
+      if (pages.some(page => object(page) && (page.id === created.id || page.targetId === created.targetId))) stop("target_lost");
+      identity = { targetId: created.targetId, pageId: created.id as number, browserGeneration: generation!, origin: url.origin };
+      const owned = temporary.get(tool) ?? new Set<string>();
+      owned.add(identityKey(identity));
+      temporary.set(tool, owned);
+      verify(await mine());
+    }
+    await documentGuard();
+    const evaluated = await call("evaluate_script", { pageId: identity.pageId, function: request.extractor, dialogAction: "dismiss", waitForStableDom: false });
+    await documentGuard();
+    await version();
+    // evaluate_script возвращает JSON в штатном fenced-блоке, не в structuredContent
+    const raw = evaluated.raw;
+    let text = "";
+    if (typeof raw === "string") text = raw;
+    else if (Array.isArray(raw)) text = raw.filter(object).filter(part => part.type === "text").map(part => part.text).filter((part): part is string => typeof part === "string").join("\n");
+    const matches = [...text.matchAll(/Script ran on page and returned:\s*```json\s*\n([\s\S]*?)\n```/g)];
+    if (matches.length !== 1 || matches[0][1].length > 1024 * 1024) stop("unsupported");
+    let payload: unknown;
+    try { payload = JSON.parse(matches[0][1]); } catch { return stop("unsupported"); }
+    if (!object(payload) || payload.origin !== identity.origin) stop("origin_changed");
+    const checkedAt = new Date().toISOString();
+    if (payload.status === "captcha" || payload.status === "login") {
+      const pausedRequest = { ...request, identity };
+      pausedDocuments.set(pausedRequest, documentId!);
+      return { status: "paused", paused: { identity, request: pausedRequest, reason: payload.status, checkedAt, evidence: [] } };
+    }
+    if (payload.status === "dialog") stop("uncertain_outcome");
+    if (payload.status !== "ok") stop("unsupported");
+    const decoded = request.decode(fields(payload.data));
+    const data = fields(decoded) as T;
+    if (!object(data) || typeof data.status !== "string" || !["ok", "candidates", "empty", "blocked", "manual_check", "unrecognized", "technical_error", "confirmed", "not_found", "unavailable", "mismatch"].includes(data.status)) stop("unsupported");
+    if (temporary.get(tool)?.has(identityKey(identity))) {
+      verify(await mine());
+      await call("close_page", { pageId: identity.pageId });
+      temporary.get(tool)!.delete(identityKey(identity));
+    }
+    return { status: "ok", data, identity, checkedAt };
+  } catch (error) {
+    const reason = error instanceof Stop ? error.reason : "uncertain_outcome";
+    const evidence = [];
+    if (evidenceUrl && (reason === "unsupported" || reason === "permission_lost")) evidence.push({
+      field: "browser_requirement",
+      value: `${operation}: нужен совместимый нативный плагин со structuredContent, текущими grants и browserGeneration; JavaScript требует права evaluate_script и явного pageId`,
+      url: evidenceUrl,
+      checkedAt: new Date().toISOString(),
+    });
+    return { status: "stopped", reason, evidence };
+  }
+}
+
+export async function resumePage(tool: Tool, paused: PausedPage): Promise<PageResult> {
+  const request = { ...paused.request, identity: { ...paused.identity } };
+  const documentId = pausedDocuments.get(paused.request);
+  if (!documentId) return { status: "stopped", reason: "uncertain_outcome", evidence: [] };
+  pausedDocuments.set(request, documentId);
+  return readPage(tool, request);
+}
