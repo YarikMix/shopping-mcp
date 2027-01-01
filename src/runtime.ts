@@ -78,6 +78,10 @@ function stop(session: Session, result: Extract<PageResult, { status: "stopped" 
   session.result.state = "stopped";
   session.result.pause = null;
   session.result.stop = { reason: result.reason, evidence: result.evidence };
+  if (result.reason === "uncertain_outcome") {
+    const coverage = session.result.coverage.find(item => item.source === session.source);
+    if (coverage) coverage.status = "technical_error";
+  }
 }
 function reference(offer: Offer, city: string): OfferRef {
   return { source: offer.source, url: offer.url, city, productId: offer.productId, sku: offer.sku, sellerId: offer.sellerId, offerId: offer.offerId, variant: offer.variant, article: offer.article };

@@ -12,6 +12,12 @@ const temporary = new WeakMap<Tool, Set<string>>();
 const pausedDocuments = new WeakMap<PageRead, { documentId: string; href: string }>();
 const identityKey = (identity: PageIdentity) => `${identity.browserGeneration}:${identity.targetId}:${identity.pageId}`;
 const releaseKeys = ["upstreamVersion", "pluginVersion", "sourceCommit", "buildKind"];
+// Только документированные коды безопасны для публичного свидетельства
+const safeErrorCodes: Record<string, true> = {
+  PERMISSION_DENIED: true, BROWSER_CALL_UNCERTAIN: true, CANCELLED: true, TAB_LIST_REQUIRED: true, SESSION_IN_USE: true,
+  BROWSER_POOL_CLOSED: true, BROWSER_BOOTSTRAP_FAILED: true, BROWSER_VERSION_MISMATCH: true, BROWSER_CATALOG_MISMATCH: true,
+  BROWSER_PROFILE_UNSUPPORTED: true, INVALID_BROWSER_ARGUMENTS: true, EVALUATE_SCRIPT_SYNTAX_ERROR: true,
+};
 const allowedFields: Record<string, true> = {
   source: true, status: true, offers: true, page: true, hasNextPage: true, checkedAt: true, reasons: true, evidence: true, offer: true,
   url: true, title: true, productId: true, sku: true, model: true, manufacturer: true, article: true, variant: true, variantDetails: true,
@@ -111,6 +117,8 @@ function firstArrival(input: PageRead, requested: URL, current: URL): boolean {
 export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T>): Promise<PageResult<T>> {
   let operation = "get_server_version";
   let evidenceUrl = "";
+  let failureCode: string | undefined;
+  let failureOperation: string | undefined;
   try {
     const url = readAddress(input);
     if (!url || typeof input.extractor !== "string" || !input.extractor.trim() || input.extractor.length > 100_000 || typeof input.decode !== "function") stop("unsupported");
@@ -132,6 +140,10 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
       catch (error) { if (error instanceof Error && error.name === "AbortError") stop("cancelled"); stop("uncertain_outcome"); }
       if (!object(result) || !object(result.details) || !object(result.details.structuredContent)) stop("unsupported");
       const data = result.details.structuredContent;
+      if (result.hasError === true || result.isError === true || result.details.isError === true || data.errorCode !== undefined) {
+        failureCode = typeof data.errorCode === "string" && Object.hasOwn(safeErrorCodes, data.errorCode) ? data.errorCode : "unknown";
+        failureOperation = name;
+      }
       const meta = data.agentBrowser;
       if (!object(meta) || typeof meta.generation !== "string" || !meta.generation || meta.structured !== true) stop("unsupported");
       if ((generation && generation !== meta.generation) || data.reconnected === true) stop("generation_changed");
@@ -140,10 +152,10 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
       grants = meta.tools as string[];
       const missing = required.find(name => !available(name));
       if (missing) { operation = missing; stop("permission_lost"); }
-      if (result.hasError === true || result.isError === true || result.details.isError === true || data.errorCode !== undefined) {
-        if (data.errorCode === "BROWSER_CALL_UNCERTAIN") stop("uncertain_outcome");
-        if (data.errorCode === "CANCELLED") stop("cancelled");
-        stop("denied");
+      if (failureCode !== undefined) {
+        if (failureCode === "PERMISSION_DENIED") stop("denied");
+        if (failureCode === "CANCELLED") stop("cancelled");
+        stop("uncertain_outcome");
       }
       return { data, raw: result.details.rawContent };
     }
@@ -255,8 +267,8 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
       url: evidenceUrl,
       checkedAt: new Date().toISOString(),
     });
-    if (evidenceUrl && (reason === "uncertain_outcome" || reason === "denied")) evidence.push({
-      field: "browser_operation", value: `${operation}: ${reason}`, url: evidenceUrl, checkedAt: new Date().toISOString(),
+    if (evidenceUrl && (failureCode !== undefined || reason === "uncertain_outcome" || reason === "denied")) evidence.push({
+      field: "browser_operation", value: `${failureOperation ?? operation}: ${failureCode ?? reason}`, url: evidenceUrl, checkedAt: new Date().toISOString(),
     });
     return { status: "stopped", reason, evidence };
   }

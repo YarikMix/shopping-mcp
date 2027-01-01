@@ -372,7 +372,62 @@ for (const options of [{ denied: true }, { throws: true }]) test(`останов
   const result = await readPage(native(options).tool, pageRequest);
   expect(result.status).toBe("stopped");
   if (result.status !== "stopped") return;
-  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_operation", value: options.denied ? "evaluate_script: denied" : "get_server_version: uncertain_outcome", url: request.url }));
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_operation", value: options.denied ? "evaluate_script: PERMISSION_DENIED" : "get_server_version: uncertain_outcome", url: request.url }));
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+});
+const nativeFailures = [
+  ["PERMISSION_DENIED", "denied"],
+  ["BROWSER_CALL_UNCERTAIN", "uncertain_outcome"],
+  ["CANCELLED", "cancelled"],
+  ["TAB_LIST_REQUIRED", "uncertain_outcome"],
+  ["SESSION_IN_USE", "uncertain_outcome"],
+  ["BROWSER_POOL_CLOSED", "uncertain_outcome"],
+  ["BROWSER_BOOTSTRAP_FAILED", "uncertain_outcome"],
+  ["BROWSER_VERSION_MISMATCH", "uncertain_outcome"],
+  ["BROWSER_CATALOG_MISMATCH", "uncertain_outcome"],
+  ["BROWSER_PROFILE_UNSUPPORTED", "uncertain_outcome"],
+  ["INVALID_BROWSER_ARGUMENTS", "uncertain_outcome"],
+  ["EVALUATE_SCRIPT_SYNTAX_ERROR", "uncertain_outcome"],
+] as const;
+function failedNative(errorCode: unknown, marker: string, guard?: string) {
+  const fixture = native();
+  fixture.tool.mcp__chrome_devtools_list_pages = async args => {
+    fixture.calls.push({ name: "mcp__chrome_devtools_list_pages", args });
+    const meta = { generation: guard === "generation" ? "generation-b" : "generation-a", structured: guard !== "unsupported", tools: guard === "grants" ? names.filter(name => !name.endsWith("evaluate_script")) : names };
+    const data = { agentBrowser: meta, ...(errorCode === undefined ? {} : { errorCode }), reconnected: guard === "reconnected", message: "PERMISSION_DENIED cookie=secret-fixture", url: "https://example.org/secret-fixture", pages: [{ id: 999, targetId: "secret-fixture" }] };
+    return { ...(marker === "isError" || marker === "hasError" ? { [marker]: true } : {}), details: { ...(marker === "detailsOnly" ? { isError: true } : {}), structuredContent: data, rawContent: "secret-fixture" } };
+  };
+  return fixture;
+}
+for (const [code, reason] of nativeFailures) for (const marker of ["isError", "hasError", "detailsOnly", "codeOnly"]) test(`нативный сбой ${code}, ${marker}: безопасная атрибуция без повторов`, async () => {
+  const { readPage } = await browser();
+  const fixture = failedNative(code, marker);
+  const result = await readPage(fixture.tool, pageRequest);
+  expect(result).toMatchObject({ status: "stopped", reason, evidence: [{ field: "browser_operation", value: `list_pages: ${code}`, url: request.url }] });
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(fixture.calls.map(call => call.name)).toEqual([names[0], names[1]]);
+});
+for (const code of [undefined, null, 42, {}, ["PERMISSION_DENIED"], "PERMISSION_DENIED cookie=secret-fixture", "TOKEN_SECRET_FIXTURE_ABCDEF", "toString"]) test(`неизвестный код не отражается: ${JSON.stringify(code)}`, async () => {
+  const { readPage } = await browser();
+  const result = await readPage(failedNative(code, "hasError").tool, pageRequest);
+  expect(result).toMatchObject({ status: "stopped", reason: "uncertain_outcome", evidence: [{ field: "browser_operation", value: "list_pages: unknown", url: request.url }] });
+  expect(JSON.stringify(result)).not.toMatch(/secret-fixture|TOKEN_SECRET|toString/);
+});
+for (const [guard, reason] of [["generation", "generation_changed"], ["reconnected", "generation_changed"], ["grants", "permission_lost"], ["unsupported", "unsupported"]] as const) test(`ошибка не обходит защиту ${guard}`, async () => {
+  const { readPage } = await browser();
+  const fixture = failedNative("PERMISSION_DENIED", "hasError", guard);
+  const result = await readPage(fixture.tool, pageRequest);
+  expect(result).toMatchObject({ status: "stopped", reason });
+  if (result.status === "stopped") expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_operation", value: "list_pages: PERMISSION_DENIED", url: request.url }));
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(fixture.calls.map(call => call.name)).toEqual([names[0], names[1]]);
+});
+test("AbortError остаётся отменой без повтора", async () => {
+  const { readPage } = await browser();
+  const fixture = native();
+  fixture.tool.mcp__chrome_devtools_list_pages = async () => { throw new DOMException("secret-fixture", "AbortError"); };
+  const result = await readPage(fixture.tool, pageRequest);
+  expect(result).toMatchObject({ status: "stopped", reason: "cancelled" });
   expect(JSON.stringify(result)).not.toContain("secret-fixture");
 });
 const arrivals = [
