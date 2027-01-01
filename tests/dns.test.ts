@@ -28,6 +28,12 @@ class Node {
   matches(selector: string): boolean {
     return selector.split(",").some(part => {
       const s = part.trim();
+      const descendant = s.match(/^(.*)\s+([^\s]+)$/);
+      if (descendant) {
+        if (!this.matches(descendant[2])) return false;
+        for (let node = this.parentElement; node; node = node.parentElement) if (node.matches(descendant[1])) return true;
+        return false;
+      }
       if (s === ":disabled") return this.tag === "button" && (this.attrs.disabled !== undefined || this.closest('fieldset[disabled]') !== null);
       const tag = s.match(/^[a-z][\w-]*/i)?.[0];
       if (tag && tag !== this.tag) return false;
@@ -84,7 +90,7 @@ async function adapter() {
   expect(await Bun.file(new URL("../src/sources/dns.ts", import.meta.url)).exists(), "Нужен загружаемый DNS адаптер").toBe(true);
   return import("../src/sources/dns.ts");
 }
-function ioFor(doc: Node, options: { origin?: string; drift?: boolean; transport?: boolean; network?: (url: string, init: RequestInit) => Promise<Response>; config?: Record<string, unknown> } = {}) {
+function ioFor(doc: Node, options: { origin?: string; arrivedUrl?: string; drift?: boolean; transport?: boolean; network?: (url: string, init: RequestInit) => Promise<Response>; config?: Record<string, unknown> } = {}) {
   const requests: PageRead[] = [];
   const io: ShoppingIO = {
     async readPublic() { throw new Error("DNS не использует HTTP"); },
@@ -92,7 +98,7 @@ function ioFor(doc: Node, options: { origin?: string; drift?: boolean; transport
     async readPage<T extends PageData>(request: PageRead<T>) {
       requests.push(request);
       expect(readAddress(request)?.href).toBe(request.url);
-      const location = { origin: options.origin ?? origin, href: request.url };
+      const location = { origin: options.origin ?? origin, href: options.arrivedUrl ?? request.url };
       const document = {
         querySelector: (s: string) => doc.querySelector(s),
         querySelectorAll: (s: string) => { const result = doc.querySelectorAll(s); if (options.drift) location.origin = "https://example.org"; return result; },
@@ -124,6 +130,114 @@ function ioFor(doc: Node, options: { origin?: string; drift?: boolean; transport
   };
   return { io, requests };
 }
+
+function liveDocument(children: Node[]) {
+  return n("document", {}, "", [
+    n("div", { class: "header-top-menu__city-selector" }, "", [n("span", { class: "city-select__text_ab12" }, "Москва")]),
+    n("div", { class: "address" }, "Казань, улица Примерная"), ...children,
+  ]);
+}
+function productRecord(overrides: Record<string, unknown> = {}) {
+  return { "@context": "https://schema.org", "@type": "Product", name: "Кабель Example C20", sku: "1234567",
+    brand: { "@type": "Brand", name: "Example" },
+    offers: { "@type": "Offer", url, availability: "https://schema.org/InStock", price: "1299", priceCurrency: "RUB" }, ...overrides };
+}
+function liveCard(records: unknown[] = [productRecord()], code?: string, availability = "В наличии") {
+  return n("div", { class: "product-card", "data-product-card": guid }, "", [
+    n("h1", { class: "product-card-top__title" }, "Кабель Example C20"),
+    ...(code ? [n("div", { class: "product-card-top__code" }, `Код товара: ${code}`)] : []),
+    n("div", { class: "product-card-top__buy" }, "", [n("div", { class: "product-buy__price" }, "1 299 ₽"), n("button", { class: "buy-btn" }, "Купить")]),
+    n("div", { class: "product-card-top__avails" }, "", [n("div", { class: "order-avail-wrap_main" }, availability)]),
+    ...records.map(record => n("script", { type: "application/ld+json" }, JSON.stringify(record))),
+  ]);
+}
+
+test("реальная пустая DNS выдача исключает 24 основные посторонние плитки", async () => {
+  const { searchDns } = await adapter();
+  const doc = liveDocument([n("h1", { class: "title" }, "По вашему запросу ничего не найдено"), listing(Array.from({ length: 24 }, () => tile()))]);
+  const result = await searchDns(query, 1, ioFor(doc).io);
+  expect(result.status).toBe("empty");
+  expect(result.offers).toEqual([]);
+});
+for (const markers of [
+  [n("h1", { class: "title" }, "Результаты поиска"), n("h2", { "data-role": "items-count" }, "Ничего не найдено")],
+  [n("h2", { "data-role": "items-count" }, "Результаты поиска"), n("h1", { class: "title" }, "По вашему запросу ничего не найдено")],
+  [n("span", { "data-role": "items-filtered-count" }, "24"), n("span", { "data-role": "items-filtered-count" }, "0")],
+]) test(`каждый основной маркер пустоты учитывается после ${markers[0].text}`, async () => {
+  const { searchDns } = await adapter();
+  const doc = liveDocument([...markers, listing(Array.from({ length: 24 }, () => tile()))]);
+  const result = await searchDns(query, 1, ioFor(doc).io);
+  expect(result.status).toBe("empty");
+  expect(result.offers).toEqual([]);
+});
+
+for (const arrivedUrl of [`${origin}/search/?q=кабель&p=1`, `${origin}/catalog/17a8a01d16404e77/kabeli/?q=кабель`]) test(`поверхность поиска ${new URL(arrivedUrl).pathname} сохраняет город заголовка`, async () => {
+  const { searchDns } = await adapter();
+  const result = await searchDns(query, 1, ioFor(liveDocument([listing(), liveCard()]), { arrivedUrl }).io);
+  expect(result.status).toBe("candidates");
+  expect(result.offers[0]).toMatchObject({ url, sku: "1234567", city: "Москва", priceKopecks: 129900 });
+});
+
+for (const price of ["1299", 1299]) test(`основная живая карточка связывает SKU JSON-LD, цену ${price} и наличие`, async () => {
+  const { readDnsCard } = await adapter();
+  const record = productRecord({ offers: { ...productRecord().offers, price } });
+  const result = await readDnsCard({ ...ref, cityId: undefined }, ioFor(liveDocument([liveCard([record])])).io);
+  expect(result.status).toBe("ok");
+  if (result.status !== "ok") return;
+  expect(result.offer).toMatchObject({ sku: "1234567", manufacturer: "Example", priceKopecks: 129900, city: "Москва", inStock: true, orderable: true, sellerId: null, feeKopecks: null });
+  expect(result.offer.evidence.some(item => item.field === "inStock" && item.value === "true")).toBe(true);
+});
+for (const conflictingOffer of [false, true]) test(`Product в head с текущим url и конфликтом offers.url ${conflictingOffer}`, async () => {
+  const { readDnsCard } = await adapter();
+  const record = productRecord({ url });
+  if (conflictingOffer) record.offers.url = `${origin}/product/aaaaaaaaaaaaaaaa/`;
+  const doc = liveDocument([
+    n("head", {}, "", [n("script", { type: "application/ld+json" }, JSON.stringify(record))]),
+    liveCard([], "1234567"),
+  ]);
+  const result = await readDnsCard({ ...ref, cityId: undefined }, ioFor(doc).io);
+  expect(result.status).toBe(conflictingOffer ? "unrecognized" : "ok");
+});
+
+for (const malformed of [{ name: {} }, { brand: { name: {} } }]) test(`некорректный Product ${Object.keys(malformed)[0]} не прерывает адаптер`, async () => {
+  const { readDnsCard } = await adapter();
+  const result = await readDnsCard({ ...ref, cityId: undefined }, ioFor(liveDocument([liveCard([productRecord(malformed)], "1234567")])).io);
+  expect(result.status).toBe("unrecognized");
+});
+for (const conflict of ["sku", "name", "url", "price", "currency", "availability", "duplicate"] as const) test(`живая карточка не принимает конфликт Product ${conflict}`, async () => {
+  const { readDnsCard } = await adapter();
+  const record = productRecord();
+  if (conflict === "sku") record.sku = "7654321";
+  if (conflict === "name") record.name = "Соседний товар";
+  if (conflict === "url") record.offers.url = `${origin}/product/aaaaaaaaaaaaaaaa/`;
+  if (conflict === "price") record.offers.price = "99";
+  if (conflict === "currency") record.offers.priceCurrency = "USD";
+  if (conflict === "availability") record.offers.availability = "https://schema.org/OutOfStock";
+  const result = await readDnsCard({ ...ref, cityId: undefined }, ioFor(liveDocument([liveCard(conflict === "duplicate" ? [record, record] : [record], "1234567")])).io);
+  expect(result.status).toBe("unrecognized");
+});
+test("кнопка покупки без явного наличия не создаёт складской остаток", async () => {
+  const { readDnsCard } = await adapter();
+  const record = productRecord();
+  delete (record.offers as Partial<typeof record.offers>).availability;
+  const result = await readDnsCard({ ...ref, cityId: undefined }, ioFor(liveDocument([liveCard([record], undefined, "Уточняйте в магазине")])).io);
+  expect(result.status).toBe("ok");
+  if (result.status === "ok") expect(result.offer).toMatchObject({ orderable: true, inStock: null, sellerId: null, feeKopecks: null });
+});
+for (const [tag, attrs, reason] of [
+  ["script", { src: "/qrator.js" }, "captcha"], ["form", { action: "/login/" }, "login"], ["dialog", { open: "" }, "dialog"],
+] as const) test(`живая карточка сохраняет остановку ${reason}`, async () => {
+  const { readDnsCard } = await adapter();
+  const result = await readDnsCard({ ...ref, cityId: undefined }, ioFor(liveDocument([liveCard(), n(tag, attrs)])).io);
+  expect(result.status).toBe(reason === "dialog" ? "stopped" : "paused");
+});
+test("dns_details без кода не заимствует SKU из JSON-LD и не делает POST", async () => {
+  const { readDnsDetails } = await adapter();
+  let calls = 0;
+  const result = await readDnsDetails({ ...ref, cityId: undefined }, ioFor(liveDocument([liveCard()]), { network: async () => { calls++; return Response.json({}); } }).io);
+  expect(result.status).toBe("unrecognized");
+  expect(calls).toBe(0);
+});
 
 const cableQuery = { ...query, variantRequirements: {
   lengthMm: { min: 200, max: 250 }, speedGbps: 40, usb4: true,

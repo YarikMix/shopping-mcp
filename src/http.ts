@@ -31,7 +31,7 @@ export function readAddress(request: PageOperation & { url: string }): URL | nul
     } else if (request.source === "yandex_market") {
       if (url.hostname !== "market.yandex.ru") return null;
       if (request.operation === "search" && url.pathname === "/search") allowed = { text: query, page, hid: /^\d{1,20}$/ };
-      else if (request.operation === "card" && /^\/(?:product--[\p{L}\p{N}_-]{1,200}\/\d{1,20}|(?:card|product)\/[\p{L}\p{N}_-]{1,200}\/\d{1,20}|product\/\d{1,20})\/?$/u.test(decodeURIComponent(url.pathname))) allowed = { sku: id, uniqueId: id, offerid: id, wareId: id, nid: id };
+      else if (request.operation === "card" && /^\/(?:product--[\p{L}\p{N}_-]{1,200}\/\d{1,20}|(?:card|product)\/[\p{L}\p{N}_-]{1,200}\/\d{1,20}|product\/\d{1,20})\/?$/u.test(decodeURIComponent(url.pathname))) allowed = { sku: id, uniqueId: id, offerid: id, wareId: id, "do-waremd5": /^[A-Za-z0-9_-]{22}$/, nid: /^\d{1,20}$/ };
       else return null;
     } else if (request.source === "dns") {
       if (url.hostname !== "www.dns-shop.ru") return null;
@@ -50,6 +50,10 @@ export function readAddress(request: PageOperation & { url: string }): URL | nul
       if (seen.has(key) || !allowed[key]?.test(value)) return null;
       seen.add(key);
     }
+    if (request.source === "yandex_market") {
+      const offers = ["wareId", "offerid", "do-waremd5"].flatMap(key => url.searchParams.getAll(key));
+      if (offers.some(value => value !== offers[0])) return null;
+    }
     return url;
   } catch { return null; }
 }
@@ -67,7 +71,18 @@ export async function readPublic(request: PublicRead): Promise<ReadResult> {
       await response.body?.cancel();
       return { status: "blocked", reason };
     };
-    if (response.status >= 300 && response.status < 400) return await failure("redirect");
+    if (response.status >= 300 && response.status < 400) {
+      let renderRequired = false;
+      const location = response.headers.get("location");
+      if (response.status === 307 && request.source === "ozon" && request.operation === "search" && url.pathname === "/api/composer-api.bx/page/json/v2" && location && (!response.url || response.url === url.href)) {
+        try {
+          const next = new URL(location, url);
+          const entries = [...next.searchParams];
+          renderRequired = next.origin === url.origin && !next.username && !next.password && !next.hash && next.pathname === url.pathname && entries.length === 2 && next.searchParams.getAll("url").length === 1 && next.searchParams.get("url") === url.searchParams.get("url") && next.searchParams.getAll("__rr").length === 1 && next.searchParams.get("__rr") === "1";
+        } catch {}
+      }
+      return await failure(renderRequired ? "composer_render_required" : "redirect");
+    }
     if (response.url && response.url !== url.href) return await failure("redirect");
     if (!response.ok) return await failure(`http_${response.status}`);
     const maxBytes = 8 * 1024 * 1024;

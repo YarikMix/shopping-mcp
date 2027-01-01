@@ -13,7 +13,7 @@ const extractor = String.raw`() => {
   if (document.querySelector('form[action*="login"], form[action*="auth"]')) return finish("login", {});
   if (document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) return finish("dialog", {});
   const excluded = 'aside, .catalog-product, [class*="recommend"], [class*="accessor"], [class*="analog"], [class*="similar"], [class*="carousel"], [class*="slider"]';
-  const clean = value => (value || "").replace(/\s+/g, " ").trim();
+  const clean = value => typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
   const text = node => {
     if (!node) return "";
     if (node.nodeType === 3) return node.textContent || "";
@@ -22,7 +22,8 @@ const extractor = String.raw`() => {
   };
   const first = (root, selector) => Array.from(root.querySelectorAll(selector)).find(node => !node.closest(excluded)) || null;
   const cityNode = document.querySelector('[data-city-name]');
-  const city = cityNode ? clean(cityNode.getAttribute("data-city-name")) || null : null;
+  const headerCity = document.querySelector('.header-top-menu__city-selector [class*="city-select__text_"]');
+  const city = clean(cityNode && cityNode.getAttribute("data-city-name")) || clean(text(headerCity)) || null;
   const cityId = cityNode ? cityNode.getAttribute("data-city-id") : null;
   const safeUrl = href => {
     try {
@@ -32,12 +33,16 @@ const extractor = String.raw`() => {
     } catch { return null; }
   };
   const data = { status: "unrecognized", offers: [], hasNextPage: false, city, cityId };
-  if (new URL(location.href).pathname === "/search/") {
-    const heading = first(document, '[data-role="items-count"]');
-    const count = first(document, '[data-role="items-filtered-count"]');
-    if ((heading && /ничего (?:не найдено|нет)|товары не найдены/i.test(clean(heading.textContent))) || (count && /^0$/.test(clean(count.textContent)))) {
-      data.status = "empty";
-      return finish("ok", data);
+  const address = new URL(location.href);
+  if (address.pathname === "/search/" || (/^\/catalog\/[a-fA-F0-9-]{8,64}\/[a-zA-Z0-9_-]+\/$/.test(address.pathname) && address.searchParams.has("q"))) {
+    for (const marker of document.querySelectorAll('h1.title, [data-role="items-count"], [data-role="items-filtered-count"]')) {
+      if (marker.closest(excluded)) continue;
+      const value = clean(marker.textContent);
+      const empty = marker.matches('[data-role="items-filtered-count"]') ? /^0$/.test(value) : /ничего (?:не найдено|нет)|товары не найдены/i.test(value);
+      if (empty) {
+        data.status = "empty";
+        return finish("ok", data);
+      }
     }
     const root = first(document, '.catalog-products');
     if (!root) return finish("ok", data);
@@ -68,7 +73,30 @@ const extractor = String.raw`() => {
   const guid = root.getAttribute("data-product-card");
   const code = clean(text(first(root, '.product-card-top__code'))).match(/\b\d{4,9}\b/);
   const url = safeUrl(location.href);
-  if (!url || !guid || !code) return finish("ok", data);
+  if (!url || !guid) return finish("ok", data);
+  const buy = first(root, '.product-card-top__buy') || root;
+  const priceText = clean(text(first(buy, '.product-buy__price')));
+  const amount = value => {
+    const match = String(value ?? "").trim().match(/^(\d{1,3}(?:[ \u00a0\u202f]\d{3})*|\d+)(?:[,.](\d{1,2}))?\s*(?:₽|руб\.?)?$/);
+    if (!match) return null;
+    const result = Number(match[1].replace(/\s/g, "")) * 100 + Number((match[2] || "").padEnd(2, "0"));
+    return Number.isSafeInteger(result) && result > 0 ? result : null;
+  };
+  let product = null;
+  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+    if (script.closest(excluded) || script.textContent.length > 262144) continue;
+    let candidate;
+    try { candidate = JSON.parse(script.textContent); } catch { continue; }
+    if (!candidate || candidate["@type"] !== "Product") continue;
+    const offerUrl = candidate.offers && candidate.offers.url;
+    if (safeUrl(offerUrl) !== url && safeUrl(candidate.url) !== url && script.closest('[data-product-card]') !== root) continue;
+    if (product || safeUrl(offerUrl) !== url || (candidate.url != null && safeUrl(candidate.url) !== url) || clean(candidate.name) !== title || !/^\d{4,9}$/.test(String(candidate.sku)) || (code && String(candidate.sku) !== code[0])) return finish("ok", data);
+    const offer = candidate.offers;
+    if (offer.priceCurrency !== "RUB" || amount(offer.price) === null || (priceText && amount(priceText) !== amount(offer.price))) return finish("ok", data);
+    product = candidate;
+  }
+  const sku = code ? code[0] : product && String(product.sku);
+  if (!sku) return finish("ok", data);
   const properties = Object.create(null);
   const evidence = [];
   for (const row of root.querySelectorAll('.product-characteristics__spec')) {
@@ -81,12 +109,20 @@ const extractor = String.raw`() => {
       if (evidence.length >= 100) break;
     }
   }
-  const stock = clean(text(first(root, '.available')));
+  const stock = clean(text(first(root, '.product-card-top__avails .order-avail-wrap_main') || first(root, '.available')));
   let inStock = null;
   let orderable = null;
   if (/нет в наличии|под заказ|закончился|распродан|недоступен|снят с продаж/i.test(stock)) inStock = false;
   else if (/в наличии/i.test(stock)) inStock = true;
-  const buttons = Array.from(root.querySelectorAll('button.buy-btn')).filter(node => !node.closest(excluded) && /^(?:купить|в корзину|заказать)$/i.test(clean(text(node))));
+  if (product && product.offers.availability != null) {
+    const availability = product.offers.availability;
+    let structuredStock = null;
+    if (availability === "https://schema.org/InStock") structuredStock = true;
+    else if (["https://schema.org/OutOfStock", "https://schema.org/PreOrder", "https://schema.org/Discontinued", "https://schema.org/SoldOut"].includes(availability)) structuredStock = false;
+    if (structuredStock !== null && inStock !== null && structuredStock !== inStock) return finish("ok", data);
+    if (inStock === null) inStock = structuredStock;
+  }
+  const buttons = Array.from(buy.querySelectorAll('button.buy-btn')).filter(node => !node.closest(excluded) && /^(?:купить|в корзину|заказать)$/i.test(clean(text(node))));
   const active = button => {
     if (button.matches(':disabled') || button.closest('[inert], [aria-disabled="true"], [hidden], [aria-hidden="true"]')) return false;
     if (!Array.from(button.getClientRects()).some(rect => rect.width > 0 && rect.height > 0)) return false;
@@ -100,9 +136,12 @@ const extractor = String.raw`() => {
   if (/недоступен|снят с продаж|нельзя заказать/i.test(stock)) orderable = false;
   if (inStock !== null) evidence.push({ field: "inStock", value: String(inStock), url });
   if (orderable !== null) evidence.push({ field: "orderable", value: String(orderable), url });
-  const offer = { url, title, productId: new URL(url).pathname.split("/")[2], sku: code[0], guid, city,
-    article: properties["Артикул производителя"] || null, model: properties["Модель"] || null, manufacturer: properties["Производитель"] || null,
-    variant: properties["Вариант"] || null, priceKopecks: clean(text(first(root, '.product-buy__price'))), inStock, orderable, evidence };
+  const brand = product && product.brand;
+  const manufacturer = clean(typeof brand === "string" ? brand : brand && brand.name) || null;
+  if ((brand != null && !manufacturer) || (manufacturer && properties["Производитель"] && manufacturer !== properties["Производитель"])) return finish("ok", data);
+  const offer = { url, title, productId: new URL(url).pathname.split("/")[2], sku, guid, city,
+    article: properties["Артикул производителя"] || null, model: properties["Модель"] || null, manufacturer: properties["Производитель"] || manufacturer,
+    variant: properties["Вариант"] || null, priceKopecks: priceText || (product && String(product.offers.price)) || "", inStock, orderable, evidence };
   Object.assign(data, { status: "ok", offer, productId: offer.productId, guid, article: offer.article });
   return finish("ok", data);
 }`;

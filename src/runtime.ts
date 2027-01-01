@@ -86,6 +86,7 @@ function completeIdentity(offer: Offer): boolean {
   return !!(offer.productId && offer.sku && (offer.source === "dns" || offer.sellerId));
 }
 async function collect(session: Session, io: ShoppingIO, query: Query) {
+  let hasReadableCard = false;
   async function check(source: Source, ref: OfferRef, listing?: Offer): Promise<boolean> {
     const coverage = session.result.coverage.find(item => item.source === source)!;
     coverage.checkedCards++;
@@ -93,11 +94,13 @@ async function collect(session: Session, io: ShoppingIO, query: Query) {
     coverage.checkedAt = new Date().toISOString();
     if (card.status === "stopped") { stop(session, card); return false; }
     if (card.status !== "ok") {
-      coverage.status = card.status === "paused" ? "manual_check" : card.status;
-      coverage.reasons.push("Карточка не подтверждена");
-      if (listing) session.offers.push({ offer: listing, status: "insufficient_data", reasons: ["Карточка не подтверждена"], proof: null, priceChanged: false });
+      if (card.status !== "unrecognized" || !hasReadableCard) coverage.status = card.status === "paused" ? "manual_check" : card.status;
+      const reason = card.status === "paused" ? "Карточка не подтверждена" : `Карточка не подтверждена (${card.reason}): ${ref.url}`;
+      coverage.reasons.push(reason);
+      if (listing) session.offers.push({ offer: listing, status: "insufficient_data", reasons: [reason], proof: null, priceChanged: false });
       return true;
     }
+    hasReadableCard = true;
     // Нормализация обязательна до выбора записи сертификации
     const offer = withVariantDetails(card.offer);
     let proof = null;
@@ -128,6 +131,7 @@ async function collect(session: Session, io: ShoppingIO, query: Query) {
   }
   for (const coverage of session.result.coverage) {
     const source = coverage.source;
+    hasReadableCard = false;
     session.source = source;
     coverage.reasons = [];
     if (query.url) {
@@ -139,7 +143,7 @@ async function collect(session: Session, io: ShoppingIO, query: Query) {
     for (let page = 1; page <= 2; page++) {
       coverage.pages++;
       const listing = await adapters[source].search(query, page, io);
-      coverage.status = listing.status === "empty" && coverage.candidates > 0 ? "candidates" : listing.status;
+      if (coverage.checkedCards === 0 || (listing.status !== "candidates" && listing.status !== "empty")) coverage.status = listing.status;
       coverage.checkedAt = listing.checkedAt;
       coverage.reasons.push(...listing.reasons);
       if (listing.stopped) { stop(session, { status: "stopped", ...listing.stopped }); return; }
