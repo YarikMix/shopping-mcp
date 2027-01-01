@@ -1,0 +1,8 @@
+{
+  "name": "@yarikmix/shopping-mcp",
+  "private": true,
+  "type": "module",
+  "omp": {
+    "skills": ["./skills"]
+  }
+}
