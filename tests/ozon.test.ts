@@ -46,6 +46,7 @@ function fixture(body: unknown, pageBody: unknown = card()) {
   let mixed = false;
   let renderedWidgets: Record<string, unknown> | undefined;
   let landing: string | undefined;
+  let afterEvaluation: string | undefined;
   let controls: { label: string; disabled?: boolean; hidden?: boolean }[] = [];
   const tools = ["get_server_version", "list_pages", "new_page", "close_page", "take_snapshot", "evaluate_script"];
   const meta = { generation: "g", structured: true, background: true, tools: tools.map(n => `mcp__chrome_devtools_${n}`) };
@@ -77,6 +78,7 @@ function fixture(body: unknown, pageBody: unknown = card()) {
       },
     };
     const output = new Function("document", "location", "window", `return (${script})()`)(document, location, { getComputedStyle: () => ({ visibility: "visible", display: "block", opacity: "1" }) });
+    if (afterEvaluation) active = afterEvaluation;
     return pack({}, `Script ran on page and returned:\n\`\`\`json\n${JSON.stringify(output)}\n\`\`\``);
   };
   const io: ShoppingIO = {
@@ -89,7 +91,7 @@ function fixture(body: unknown, pageBody: unknown = card()) {
     readPage(request) { return readPage(tool, request); },
     async resumePage() { throw new Error("Не запрашивалось"); },
   };
-  return { io, calls, setDrift: () => { drift = true; }, setBlock: (value: string) => { blocked = value; }, useDom: () => { dom = true; }, useMixed: (widgets?: Record<string, unknown>) => { dom = true; mixed = true; renderedWidgets = widgets; }, setControls: (value: typeof controls) => { controls = value; }, setLanding: (value: string) => { landing = value; } };
+  return { io, calls, setDrift: () => { drift = true; }, setBlock: (value: string) => { blocked = value; }, useDom: () => { dom = true; }, useMixed: (widgets?: Record<string, unknown>) => { dom = true; mixed = true; renderedWidgets = widgets; }, setControls: (value: typeof controls) => { controls = value; }, setLanding: (value: string) => { landing = value; }, setAfterEvaluation: (value: string) => { afterEvaluation = value; } };
 }
 
 describe("Ozon", () => {
@@ -532,6 +534,8 @@ describe("Ozon", () => {
   });
   for (const landing of [
     "https://www.ozon.ru/search/?from_global=true&text=cable",
+    "https://www.ozon.ru/search/?__rr=1&from_global=true&text=cable",
+    "https://www.ozon.ru/search/?text=cable&from_global=true&__rr=1",
     "https://www.ozon.ru/search/?text=cable&page=1&__rr=1&abt_att=1",
     "https://www.ozon.ru/category/cables-123/brand-456/?brand_was_predicted=true&category_was_predicted=true&deny_category_prediction=true&text=cable",
     "https://www.ozon.ru/category/cables-123/brand-456/?__rr=1&abt_att=1&brand_was_predicted=true&category_was_predicted=true&deny_category_prediction=true&text=cable",
@@ -541,6 +545,9 @@ describe("Ozon", () => {
     ["https://example.org/search/?text=cable&page=2", false],
     ["/search/?text=cable&page=2&page=2", false],
     ["/search/?text=cable&page=1", false],
+    ["/search/?text=cable&page=2&__rr=1", false],
+    ["/search/?text=cable&page=2&extra=1", false],
+    ["/search/?text=cable&text=cable&page=2", false],
   ] as const) test(`пагинация канонической первой страницы ${landing} -> ${nextPage}`, async () => {
     const f = fixture("<html></html>", search([tile()], nextPage));
     f.useDom();
@@ -565,6 +572,57 @@ describe("Ozon", () => {
     expect(result.hasNextPage).toBe(false);
     expect(f.calls.scripts).toEqual([]);
     expect(f.calls.http).toHaveLength(1);
+  });
+  for (const suffix of [
+    "__rr=2&from_global=true&text=cable",
+    "__rr=1&from_global=false&text=cable",
+    "__rr=1&from_global=true",
+    "__rr=1&from_global=true&text=other",
+    "__rr=1&from_global=true&text=cable&text=cable",
+    "__rr=1&from_global=true&text=cable&__rr=1",
+    "__rr=1&from_global=true&text=cable&from_global=true",
+    "__rr=1&from_global=true&text=cable&extra=1",
+    "__rr=1&from_global=true&text=cable&page=1",
+    "__rr=1&from_global=true&text=cable&abt_att=1",
+  ]) test(`отрисованный from_global отвергает изменённый arrival ${suffix}`, async () => {
+    const f = fixture("<html></html>", search([tile()], "/search/?text=cable&page=2"));
+    f.useDom();
+    f.setLanding("https://www.ozon.ru/search/?" + suffix);
+    const result = await searchOzon({ ...query, text: "cable" }, 1, f.io);
+    expect(result.status).toBe("manual_check");
+    expect(result.offers).toEqual([]);
+    expect(result.hasNextPage).toBe(false);
+    expect(f.calls.scripts).toEqual([]);
+  });
+  test("from_global arrival не пересылает __rr на вторую страницу и в данные", async () => {
+    const f = fixture("<html></html>", search([tile()], "/search/?text=cable&page=2"));
+    f.useDom();
+    f.setLanding("https://www.ozon.ru/search/?__rr=1&from_global=true&text=cable");
+    const first = await searchOzon({ ...query, text: "cable" }, 1, f.io);
+    expect(first.status).toBe("candidates");
+    expect(first.hasNextPage).toBe(true);
+    f.setLanding("https://www.ozon.ru/search/?text=cable&page=2");
+    const second = await searchOzon({ ...query, text: "cable" }, 2, f.io);
+    expect(second.status).toBe("candidates");
+    expect(second.hasNextPage).toBe(false);
+    expect(f.calls.page).toEqual(["https://www.ozon.ru/search/?text=cable&page=1", "https://www.ozon.ru/search/?text=cable&page=2"]);
+    expect(f.calls.http).toEqual([
+      "https://www.ozon.ru/api/composer-api.bx/page/json/v2?url=%2Fsearch%2F%3Ftext%3Dcable%26page%3D1",
+      "https://www.ozon.ru/api/composer-api.bx/page/json/v2?url=%2Fsearch%2F%3Ftext%3Dcable%26page%3D2",
+    ]);
+    expect(JSON.stringify([first, second])).not.toContain("__rr");
+    expect(JSON.stringify([first, second])).not.toContain("from_global");
+  });
+  test("from_global arrival остаётся заморожен после исполнения extractor", async () => {
+    const f = fixture("<html></html>", search([tile()], "/search/?text=cable&page=2"));
+    f.useDom();
+    f.setLanding("https://www.ozon.ru/search/?__rr=1&from_global=true&text=cable");
+    f.setAfterEvaluation("https://www.ozon.ru/search/?from_global=true&text=cable");
+    const result = await searchOzon({ ...query, text: "cable" }, 1, f.io);
+    expect(result.status).toBe("manual_check");
+    expect(result.offers).toEqual([]);
+    expect(result.hasNextPage).toBe(false);
+    expect(f.calls.scripts).toHaveLength(1);
   });
   test("служебный sh первого прибытия не выходит из карточки и evidence", async () => {
     const f = fixture({}, card());

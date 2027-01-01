@@ -1,6 +1,32 @@
 import { readAddress } from "../http.ts";
 import type { CardResult, DnsDetails, Evidence, Listing, Offer, OfferRef, Query, ShoppingIO } from "../types.ts";
 
+// Общая статическая проверка встраивается без данных страницы или пользователя
+const challengeCheck = String.raw`
+  const hasChallenge = () => {
+    const visible = element => {
+      try {
+        if (element.closest('script, style, template')) return false;
+        for (let node = element; node; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          // visibility наследуется, но потомок может явно восстановить видимость
+          if (node === element && (style.visibility === "hidden" || style.visibility === "collapse")) return false;
+          if (style.display === "none" || Number.parseFloat(style.opacity) === 0 || style.contentVisibility === "hidden") return false;
+          if (typeof style.display !== "string" || (node === element && typeof style.visibility !== "string") || typeof style.opacity !== "string") return true;
+        }
+        for (const rect of element.getClientRects()) if (rect.width > 0 && rect.height > 0) return true;
+        return false;
+      } catch { return true; }
+    };
+    for (const marker of document.querySelectorAll('[id*="qrator"], [class*="qrator"], iframe[src*="qrator"], iframe[src*="captcha"], [id*="captcha"], [class*="captcha"], [name*="captcha"], [data-sitekey], [class*="turnstile"], [id*="turnstile"]')) {
+      if (visible(marker)) return true;
+      // У обёртки display:contents нет собственного бокса, но проверка может быть видна внутри
+      for (const child of marker.querySelectorAll('*')) if (visible(child)) return true;
+    }
+    return false;
+  };
+`;
+
 // Селекторы и семантика полей сверены с публичными DNS-коннекторами
 // Поиск и карточка читают DOM, дополнительные сведения используют только ограниченные запросы чтения
 const extractor = String.raw`() => {
@@ -9,7 +35,8 @@ const extractor = String.raw`() => {
     if (location.origin !== "https://www.dns-shop.ru") return { origin: location.origin, status: "origin_changed" };
     return { origin: location.origin, status, data };
   };
-  if (document.querySelector('script[src*="qrator"], [id^="qrator"], [class^="qrator"], iframe[src*="captcha"], [class*="captcha"]')) return finish("captcha", {});
+  ${challengeCheck}
+  if (hasChallenge()) return finish("captcha", {});
   if (document.querySelector('form[action*="login"], form[action*="auth"]')) return finish("login", {});
   if (document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) return finish("dialog", {});
   const excluded = 'aside, .catalog-product, [class*="recommend"], [class*="accessor"], [class*="analog"], [class*="similar"], [class*="carousel"], [class*="slider"]';
@@ -153,9 +180,10 @@ const detailsExtractor = String.raw`async () => {
     if (location.origin !== "https://www.dns-shop.ru") return { origin: location.origin, status: "origin_changed" };
     return { origin: location.origin, status, data };
   };
+  ${challengeCheck}
   const state = () => {
     if (location.origin !== "https://www.dns-shop.ru") return "origin_changed";
-    if (document.querySelector('script[src*="qrator"], [id^="qrator"], [class^="qrator"], iframe[src*="captcha"], [class*="captcha"]')) return "captcha";
+    if (hasChallenge()) return "captcha";
     if (document.querySelector('form[action*="login"], form[action*="auth"]')) return "login";
     if (document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) return "dialog";
     return "ok";

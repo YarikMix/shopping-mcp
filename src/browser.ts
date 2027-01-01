@@ -95,10 +95,10 @@ function firstArrival(input: PageRead, requested: URL, current: URL): boolean {
     if (input.operation === "search" && requested.pathname === "/search/" && requested.searchParams.get("page") === "1") {
       const text = requested.searchParams.get("text");
       if (!text || values.get("text") !== text) return false;
+      if (current.pathname === "/search/" && values.get("from_global") === "true") return exact({ text, from_global: "true", __rr: "1" });
       const servicePair = (!values.has("__rr") && !values.has("abt_att")) || (values.get("__rr") === "1" && values.get("abt_att") === "1");
       if (!servicePair) return false;
       if (current.pathname === "/search/") {
-        if (values.get("from_global") === "true") return exact({ text, from_global: "true" });
         return values.get("page") === "1" && exact({ text, page: "1", __rr: "1", abt_att: "1" });
       }
       const flags = { brand_was_predicted: "true", category_was_predicted: "true", deny_category_prediction: "true" };

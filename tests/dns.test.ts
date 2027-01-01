@@ -15,7 +15,8 @@ const query = { text: "кабель", city: "Москва", requirements: [] };
 // Небольшое дерево поддерживает используемое подмножество CSS без стороннего DOM
 class Node {
   parentElement: Node | null = null;
-  computedStyle = { display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto", contentVisibility: "visible" };
+  // Пустое значение означает отсутствие CSS-переопределения
+  computedStyle = { display: "", visibility: "", opacity: "1", pointerEvents: "auto", contentVisibility: "visible" };
   rects = [{ width: 120, height: 32 }];
   getClientRects() { return this.rects; }
   constructor(readonly tag: string, readonly attrs: Record<string, string> = {}, readonly text = "", readonly children: Node[] = []) {
@@ -60,6 +61,13 @@ class Node {
   querySelector(selector: string) { return this.querySelectorAll(selector)[0] ?? null; }
 }
 const n = (tag: string, attrs: Record<string, string> = {}, text = "", children: Node[] = []) => new Node(tag, attrs, text, children);
+function computedStyleOf(node: Node) {
+  let visibility = "visible";
+  for (let ancestor: Node | null = node; ancestor; ancestor = ancestor.parentElement) {
+    if (ancestor.computedStyle.visibility) { visibility = ancestor.computedStyle.visibility; break; }
+  }
+  return { ...node.computedStyle, display: node.computedStyle.display || (node.attrs.hidden !== undefined ? "none" : "block"), visibility };
+}
 function documentOf(children: Node[], city = "Москва") {
   return n("document", {}, "", [n("span", { "data-city-name": city, "data-city-id": "11111111-2222-3333-4444-555555555555" }), ...children]);
 }
@@ -105,7 +113,7 @@ function ioFor(doc: Node, options: { origin?: string; arrivedUrl?: string; drift
       };
       const payload = await runInNewContext(`(${request.extractor})()`, {
         document, location, URL, FormData, TextDecoder, AbortController, setTimeout, clearTimeout,
-        getComputedStyle: (node: Node) => node.computedStyle,
+        getComputedStyle: computedStyleOf,
         window: { baseHeaderConfig: { config: options.config ?? { cityGuid: "11111111-2222-3333-4444-555555555555", siteId: "8c2e120b-8732-48a7-8178-0e04d47962d8" } } },
         fetch: options.network ?? (async () => new Response("", { status: 403 })),
       });
@@ -225,7 +233,7 @@ test("кнопка покупки без явного наличия не соз
   if (result.status === "ok") expect(result.offer).toMatchObject({ orderable: true, inStock: null, sellerId: null, feeKopecks: null });
 });
 for (const [tag, attrs, reason] of [
-  ["script", { src: "/qrator.js" }, "captcha"], ["form", { action: "/login/" }, "login"], ["dialog", { open: "" }, "dialog"],
+  ["div", { id: "qrator-challenge" }, "captcha"], ["form", { action: "/login/" }, "login"], ["dialog", { open: "" }, "dialog"],
 ] as const) test(`живая карточка сохраняет остановку ${reason}`, async () => {
   const { readDnsCard } = await adapter();
   const result = await readDnsCard({ ...ref, cityId: undefined }, ioFor(liveDocument([liveCard(), n(tag, attrs)])).io);
@@ -348,8 +356,90 @@ for (const marker of [
 
 test("challengeBeforeEmpty: капча приостанавливает даже пустую выдачу", async () => {
   const { searchDns } = await adapter();
-  const result = await searchDns(query, 1, ioFor(documentOf([n("script", { src: "/qrator.js" }), n("h1", { "data-role": "items-count" }, "Ничего не найдено")])).io);
+  const result = await searchDns(query, 1, ioFor(documentOf([n("div", { id: "qrator-challenge" }), n("h1", { "data-role": "items-count" }, "Ничего не найдено")])).io);
   expect(result.paused?.reason).toBe("captcha");
+});
+for (const passive of ["script", "template", "hidden", "display", "visibility", "opacity", "no-box"] as const) test(`пассивная защита ${passive} не блокирует DNS поиск, карточку и детали`, async () => {
+  const { searchDns, readDnsCard, readDnsDetails } = await adapter();
+  const marker = n("div", { class: "captcha" });
+  const wrapper = n(passive === "template" ? "template" : "div", passive === "hidden" ? { hidden: "" } : {}, "", [marker]);
+  if (passive === "display") wrapper.computedStyle.display = "none";
+  if (passive === "visibility") wrapper.computedStyle.visibility = "hidden";
+  if (passive === "opacity") wrapper.computedStyle.opacity = "0";
+  if (passive === "no-box") marker.rects = [];
+  const protection = passive === "script" ? n("script", { src: "/qrator.js" }) : wrapper;
+  const empty = await searchDns(query, 1, ioFor(documentOf([protection, n("h1", { class: "title" }, "Ничего не найдено"), n("aside", {}, "", [listing()])]), { transport: true }).io);
+  expect(empty.status).toBe("empty");
+  expect(empty.offers).toEqual([]);
+  expect((await searchDns(query, 1, ioFor(documentOf([protection, listing()]), { transport: true }).io)).status).toBe("candidates");
+  expect((await readDnsCard(ref, ioFor(documentOf([protection, card()]), { transport: true }).io)).status).toBe("ok");
+  expect((await readDnsDetails(ref, ioFor(documentOf([protection, card([stock()])]), { transport: true }).io)).status).toBe("ok");
+});
+for (const kind of ["qrator", "iframe", "control", "id", "aria", "boxless", "unknown"] as const) test(`видимая или неопределённая капча ${kind} приоритетна во всех DNS вызовах`, async () => {
+  const { searchDns, readDnsCard, readDnsDetails } = await adapter();
+  const hidden = n("div", { class: "captcha", hidden: "" });
+  let marker = n("div", { id: "qrator-challenge" });
+  if (kind === "iframe") marker = n("iframe", { src: "https://example.invalid/captcha" });
+  if (kind === "control") marker = n("input", { name: "captcha" });
+  if (kind === "id") marker = n("div", { id: "captcha" });
+  if (kind === "aria") marker.attrs["aria-hidden"] = "true";
+  if (kind === "boxless") { marker = n("div", { class: "captcha" }, "", [n("button", {}, "Проверить")]); marker.rects = []; marker.computedStyle.display = "contents"; }
+  if (kind === "unknown") marker.getClientRects = () => { throw new Error("Нет данных о видимости"); };
+  const search = await searchDns(query, 1, ioFor(documentOf([hidden, marker, n("h1", { class: "title" }, "Ничего не найдено"), listing()]), { transport: true }).io);
+  expect(search.paused?.reason).toBe("captcha");
+  const result = await readDnsCard(ref, ioFor(documentOf([hidden, marker, cableCard()]), { transport: true }).io);
+  expect(result.status).toBe("paused");
+  let calls = 0;
+  const details = await readDnsDetails(ref, ioFor(documentOf([hidden, marker, card()]), { transport: true, network: async () => { calls++; return Response.json({}); } }).io);
+  expect(details.status).toBe("paused");
+  expect(calls).toBe(0);
+});
+for (const override of ["ancestor-visibility", "marker-visibility", "ancestor-hidden", "marker-hidden"] as const) test(`CSS-переопределение ${override} не скрывает видимую капчу от DNS`, async () => {
+  const { searchDns, readDnsCard, readDnsDetails } = await adapter();
+  const button = n("button", {}, "Проверить");
+  const marker = n("div", { id: "captcha" }, "", [button]);
+  const wrapper = n("div", {}, "", [marker]);
+  if (override === "ancestor-visibility") {
+    wrapper.computedStyle.visibility = "hidden";
+    marker.computedStyle.visibility = "visible";
+  }
+  if (override === "marker-visibility") {
+    marker.computedStyle.visibility = "hidden";
+    button.computedStyle.visibility = "visible";
+  }
+  if (override === "ancestor-hidden") { wrapper.attrs.hidden = ""; wrapper.computedStyle.display = "block"; }
+  if (override === "marker-hidden") { marker.attrs.hidden = ""; marker.computedStyle.display = "block"; }
+  const search = await searchDns(query, 1, ioFor(documentOf([wrapper, n("h1", { class: "title" }, "Ничего не найдено"), listing()]), { transport: true }).io);
+  expect(search.paused?.reason).toBe("captcha");
+  expect((await readDnsCard(ref, ioFor(documentOf([wrapper, cableCard()]), { transport: true }).io)).status).toBe("paused");
+  let calls = 0;
+  const details = await readDnsDetails(ref, ioFor(documentOf([wrapper, card()]), { transport: true, network: async () => { calls++; return Response.json({}); } }).io);
+  expect(details.status).toBe("paused");
+  expect(calls).toBe(0);
+});
+test("один Qrator script без товаров остаётся неизвестной страницей во всех DNS вызовах", async () => {
+  const { searchDns, readDnsCard, readDnsDetails } = await adapter();
+  const { io } = ioFor(documentOf([n("script", { src: "/qrator.js" })]), { transport: true });
+  expect((await searchDns(query, 1, io)).status).toBe("unrecognized");
+  expect((await readDnsCard(ref, io)).status).toBe("unrecognized");
+  expect((await readDnsDetails(ref, io)).status).toBe("unrecognized");
+});
+for (const phase of ["response", "body"] as const) test(`капча во время ${phase} прерывает детали без второго POST`, async () => {
+  const { readDnsDetails } = await adapter();
+  const doc = documentOf([n("script", { src: "/qrator.js" }), card()]);
+  let calls = 0;
+  const show = () => { const marker = n("div", { id: "captcha" }); marker.parentElement = doc; doc.children.push(marker); };
+  const result = await readDnsDetails(ref, ioFor(doc, { transport: true, network: async () => {
+    calls++;
+    if (phase === "response") show();
+    return new Response(new ReadableStream({ pull(controller) {
+      if (phase === "body") show();
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ shops: [], avail: { products: [{ productId: guid, branches: [] }] } })));
+      controller.close();
+    } }, { highWaterMark: 0 }));
+  } }).io);
+  expect(result.status).toBe("paused");
+  expect(calls).toBe(1);
 });
 test("unknownLayout: отсутствие основного блока не означает пустоту", async () => {
   const { searchDns } = await adapter();
