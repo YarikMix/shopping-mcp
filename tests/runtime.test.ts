@@ -111,6 +111,40 @@ async function withPublic<T>(fn: () => Promise<T>, count = 0, next = false, opti
   }) as typeof fetch;
   try { return await fn(); } finally { globalThis.fetch = saved; }
 }
+for (const code of ["TAB_LIST_REQUIRED", "SESSION_IN_USE", "BROWSER_POOL_CLOSED", "BROWSER_BOOTSTRAP_FAILED", "BROWSER_VERSION_MISMATCH", "BROWSER_CATALOG_MISMATCH", "BROWSER_PROFILE_UNSUPPORTED", "INVALID_BROWSER_ARGUMENTS", "EVALUATE_SCRIPT_SYNTAX_ERROR", "BROWSER_CALL_UNCERTAIN", "TOKEN_SECRET_FIXTURE", undefined]) {
+  for (const card of [false, true]) test(`технический list_pages ${code ?? "без кода"} не блокировка магазина, карточка=${card}`, async () => {
+    const b = boundary();
+    const original = b.tool.mcp__chrome_devtools_list_pages;
+    b.tool.mcp__chrome_devtools_list_pages = async args => {
+      const result = await original(args) as { details: { structuredContent: Record<string, unknown>; isError?: boolean; rawContent?: unknown } };
+      result.details.isError = true;
+      Object.assign(result.details.structuredContent, { ...(code === undefined ? {} : { errorCode: code }), message: "PERMISSION_DENIED secret-fixture", url: "https://example.org/secret-fixture" });
+      result.details.rawContent = "secret-fixture";
+      return result;
+    };
+    const result = await runShopping(b.tool, card ? { ...direct, variantRequirements: undefined } : { ...query, sources: ["dns", "ozon"] });
+    expect(result.state).toBe("stopped");
+    expect(result.stop).toMatchObject({ reason: "uncertain_outcome", evidence: [{ field: "browser_operation", value: `list_pages: ${code === "TOKEN_SECRET_FIXTURE" || code === undefined ? "unknown" : code}` }] });
+    expect(result.coverage[0]?.status).toBe("technical_error");
+    expect(result.coverage[1]?.pages ?? 0).toBe(0);
+    expect(result.comparison.offers).toEqual([]);
+    expect(JSON.stringify(result)).not.toMatch(/secret-fixture|TOKEN_SECRET/);
+    expect(b.events).toEqual(["get_server_version", "list_pages"]);
+  });
+}
+for (const [code, reason, status] of [["PERMISSION_DENIED", "denied", "blocked"], ["CANCELLED", "cancelled", "blocked"]] as const) test(`DNS сохраняет явную остановку ${code}`, async () => {
+  const b = boundary();
+  const original = b.tool.mcp__chrome_devtools_list_pages;
+  b.tool.mcp__chrome_devtools_list_pages = async args => {
+    const result = await original(args) as { details: { structuredContent: Record<string, unknown> } };
+    result.details.structuredContent.errorCode = code;
+    return result;
+  };
+  const result = await runShopping(b.tool, { ...query, sources: ["dns"] });
+  expect(result.stop).toMatchObject({ reason, evidence: [{ value: `list_pages: ${code}` }] });
+  expect(result.coverage[0]?.status).toBe(status);
+  expect(b.events).toEqual(["get_server_version", "list_pages"]);
+});
 test("threeSources: каждый источник получает явный охват", async () => {
   const b = boundary();
   const result = await withPublic(() => runShopping(b.tool, query));
