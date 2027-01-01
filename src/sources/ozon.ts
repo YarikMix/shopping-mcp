@@ -147,7 +147,7 @@ const extractor = String.raw`function () {
     const categoryFlags = { brand_was_predicted: "true", category_was_predicted: "true", deny_category_prediction: "true" };
     const servicePair = (!params.has("__rr") && !params.has("abt_att")) || (params.get("__rr") === "1" && params.get("abt_att") === "1");
     const categoryParamCount = params.has("__rr") ? 6 : 4;
-    const canonicalSearch = current.pathname === "/search/" && params.size === 2 && params.get("from_global") === "true" && params.has("text");
+    const canonicalSearch = current.pathname === "/search/" && params.size === (params.has("__rr") ? 3 : 2) && (!params.has("__rr") || params.get("__rr") === "1") && params.get("from_global") === "true" && params.has("text");
     const canonicalCategory = /^\/category\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/$/.test(current.pathname) && servicePair && params.size === categoryParamCount && params.has("text") && Object.entries(categoryFlags).every(([key, value]) => params.get(key) === value);
     const firstPage = params.get("page") === "1" || canonicalSearch || canonicalCategory;
     for (const [key, data] of widgets) {

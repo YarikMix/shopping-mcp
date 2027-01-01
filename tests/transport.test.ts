@@ -380,6 +380,8 @@ const arrivals = [
   ["dns", "search", "https://www.dns-shop.ru/search/?q=cable&p=1", "https://www.dns-shop.ru/catalog/0123456789abcdef/cables/?q=cable&stock=now-today-tomorrow-later-out_of_stock&order=popular"],
   ["yandex_market", "card", "https://market.yandex.ru/card/cable/123?sku=456&wareId=abcdefghijklmnopqrstuv", "https://market.yandex.ru/card/cable/123?sku=456&do-waremd5=abcdefghijklmnopqrstuv&nid=123"],
   ["ozon", "search", "https://www.ozon.ru/search/?text=cable&page=1", "https://www.ozon.ru/search/?from_global=true&text=cable"],
+  ["ozon", "search", "https://www.ozon.ru/search/?text=cable&page=1", "https://www.ozon.ru/search/?__rr=1&from_global=true&text=cable"],
+  ["ozon", "search", "https://www.ozon.ru/search/?text=cable&page=1", "https://www.ozon.ru/search/?text=cable&from_global=true&__rr=1"],
   ["ozon", "search", "https://www.ozon.ru/search/?text=cable&page=1", "https://www.ozon.ru/category/cables/usb/?__rr=1&abt_att=1&brand_was_predicted=true&category_was_predicted=true&deny_category_prediction=true&text=cable"],
   ["ozon", "card", "https://www.ozon.ru/product/cable-123/", "https://www.ozon.ru/product/cable-123/?sh=Abc_123-xyz"],
 ] as const;
@@ -491,10 +493,12 @@ test("snapshot другого URL блокирует evaluate даже на то
   expect((await readPage(f.tool, { ...pageRequest, identity: undefined })).status).toBe("stopped");
   expect(f.wasEvaluated()).toBe(false);
 });
-test("принятый href заморожен после evaluate и через pause", async () => {
+for (const landing of [
+  "https://www.ozon.ru/search/?from_global=true&text=cable",
+  "https://www.ozon.ru/search/?__rr=1&from_global=true&text=cable",
+]) test(`принятый href заморожен после evaluate и через pause ${landing}`, async () => {
   const { readPage, resumePage } = await browser();
   const initial = "https://www.ozon.ru/search/?text=cable&page=1";
-  const landing = "https://www.ozon.ru/search/?from_global=true&text=cable";
   const paused = await readPage(landingFixture(initial, landing, landing, landing, "captcha").tool, { ...pageRequest, url: initial, operation: "search", identity: undefined });
   expect(paused.status).toBe("paused");
   if (paused.status !== "paused") return;
@@ -505,6 +509,30 @@ test("принятый href заморожен после evaluate и через
   expect(f.wasEvaluated()).toBe(false);
   const drift = landingFixture(initial, landing, landing, initial);
   expect((await readPage(drift.tool, { ...pageRequest, url: initial, operation: "search", identity: undefined })).status).toBe("stopped");
+});
+for (const search of [
+  "__rr=2&from_global=true&text=cable",
+  "__rr=1&from_global=false&text=cable",
+  "__rr=1&from_global=true",
+  "__rr=1&from_global=true&text=other",
+  "__rr=1&from_global=true&text=cable&text=cable",
+  "__rr=1&from_global=true&text=cable&from_global=true",
+  "__rr=1&from_global=true&text=cable&extra=1",
+  "__rr=1&from_global=true&text=cable&page=1",
+  "__rr=1&from_global=true&text=cable&abt_att=1",
+]) test(`Ozon отвергает ненаблюдаемый from_global arrival ${search}`, async () => {
+  const { readPage } = await browser();
+  const initial = "https://www.ozon.ru/search/?text=cable&page=1";
+  const f = landingFixture(initial, "https://www.ozon.ru/search/?" + search);
+  expect(await readPage(f.tool, { ...pageRequest, url: initial, operation: "search", identity: undefined })).toMatchObject({ status: "stopped", reason: "uncertain_outcome" });
+  expect(f.wasEvaluated()).toBe(false);
+});
+test("Ozon from_global arrival не заменяет запрошенную вторую страницу", async () => {
+  const { readPage } = await browser();
+  const initial = "https://www.ozon.ru/search/?text=cable&page=2";
+  const f = landingFixture(initial, "https://www.ozon.ru/search/?__rr=1&from_global=true&text=cable");
+  expect((await readPage(f.tool, { ...pageRequest, url: initial, operation: "search", identity: undefined })).status).toBe("stopped");
+  expect(f.wasEvaluated()).toBe(false);
 });
 test("Composer допускает только сигнал точного 307 без чтения Location", async () => {
   const { readPublic } = await http();

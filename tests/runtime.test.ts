@@ -81,6 +81,7 @@ function boundary(options: { captcha?: boolean; city?: string; seller?: string |
           return null;
         },
         querySelectorAll: (selector: string) => {
+          if ((captcha || location.href === options.pauseCard) && selector.includes("captcha")) return [{ matches: () => false, closest: () => null, getClientRects: () => [{ width: 100, height: 20 }], querySelectorAll: () => [], parentElement: null }];
           if (selector.split(",").some(part => part.trim() === '[data-role="items-count"]')) return [{ textContent: "Ничего не найдено", closest: () => null, matches: (selector: string) => selector === '[data-role="items-count"]' }];
           if (selector === 'script[type="application/json"]') return [{ textContent: JSON.stringify({ widgetStates: options.unrecognizedCards?.includes(location.href) ? {} : widgetStates, error: options.jsonChallenge, location: { current: { city: options.city ?? "Москва" } } }) }];
           if (selector.includes("webAddToCart")) return [{ innerText: "В корзину", getClientRects: () => [{}], closest: () => null, parentElement: null }];
@@ -310,6 +311,21 @@ test("переходит по второй штатной странице и н
   const result = await withPublic(() => runShopping(b.tool, { ...query, sources: ["ozon"] }), 1, true);
   expect(result.coverage[0]?.pages).toBe(2);
   expect(result.coverage[0]?.checkedCards).toBe(1);
+});
+test("DNS капча сохраняет паузу до явного продолжения и затем возвращает пустой охват", async () => {
+  const b = boundary({ captcha: true });
+  const request = { ...query, sources: ["dns"] as const };
+  const first = await runShopping(b.tool, { ...request, sources: [...request.sources] });
+  expect(first.state).toBe("paused");
+  expect(first.pause?.reason).toBe("captcha");
+  const reads = b.events.length;
+  expect((await runShopping(b.tool, query)).state).toBe("paused");
+  expect(b.events.length).toBe(reads);
+  b.clear();
+  const resumed = await resumeShopping(b.tool, "continue");
+  expect(resumed?.state).toBe("complete");
+  expect(resumed?.coverage[0]?.status).toBe("empty");
+  expect(resumed?.comparison.available).toEqual([]);
 });
 test("отмена паузы не читает страницу повторно", async () => {
   const b = boundary({ captcha: true });
