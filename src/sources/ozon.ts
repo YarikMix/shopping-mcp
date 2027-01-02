@@ -144,13 +144,7 @@ const extractor = String.raw`function () {
     let hasNextPage = false;
     const current = new URL(location.href);
     const params = current.searchParams;
-    const categoryFlags = { brand_was_predicted: "true", category_was_predicted: "true", deny_category_prediction: "true" };
-    const servicePair = (!params.has("__rr") && !params.has("abt_att")) || (params.get("__rr") === "1" && params.get("abt_att") === "1");
-    const categoryParamCount = params.has("__rr") ? 6 : 4;
-    const canonicalSearch = current.pathname === "/search/" && params.size === (params.has("__rr") ? 3 : 2) && (!params.has("__rr") || params.get("__rr") === "1") && params.get("from_global") === "true" && params.has("text");
-    const canonicalCategory = /^\/category\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/$/.test(current.pathname) && servicePair && params.size === categoryParamCount && params.has("text") && Object.entries(categoryFlags).every(([key, value]) => params.get(key) === value);
-    const predictedCategory = /^\/category\/[A-Za-z0-9_-]+\/$/.test(current.pathname) && params.size === 3 && params.has("text") && params.get("category_was_predicted") === "true" && params.get("deny_category_prediction") === "true";
-    const firstPage = params.get("page") === "1" || canonicalSearch || canonicalCategory || predictedCategory;
+    const firstPage = !params.has("page") || params.get("page") === "1";
     let nextPage = null;
     if (firstPage) nextPage = "2";
     else if (params.get("page") === "2") nextPage = "3";
@@ -356,6 +350,24 @@ function listing(fields: unknown, page: number, checkedAt: string): Listing {
 // Исполняется только доверенная константа, JSON передаётся как значение через document
 const parsePublic = new Function("document", "location", `return (${extractor})()`) as (document: object, location: object) => unknown;
 
+function explicitOzonBrand(query: Query, page: number): string | undefined {
+  if (page !== 1 || (query.alternatives && query.text !== query.alternatives.exactText)) return undefined;
+  const normalize = (value: string) => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
+  let brand: string | undefined;
+  for (const item of query.requirements) {
+    if (normalize(item.field) !== "бренд") continue;
+    const value = normalize(item.value);
+    if (!value || (brand !== undefined && value !== brand)) return undefined;
+    brand = value;
+  }
+  if (query.alternatives) {
+    const value = normalize(query.alternatives.brand);
+    if (!value || (brand !== undefined && value !== brand)) return undefined;
+    if (query.selection?.models.some(model => model.trim())) brand = value;
+  }
+  return brand;
+}
+
 export async function searchOzon(query: Query, page: number, io: ShoppingIO): Promise<Listing> {
   const checkedAt = new Date().toISOString();
   const fail = (status: Listing["status"], reason: string): Listing => ({ source: "ozon", status, offers: [], page, hasNextPage: false, checkedAt, reasons: [reason], evidence: [] });
@@ -367,8 +379,11 @@ export async function searchOzon(query: Query, page: number, io: ShoppingIO): Pr
   composer.searchParams.set("url", `${url.pathname}${url.search}`);
   const response = await io.readPublic({ source: "ozon", operation: "search", url: composer.href });
   const render = async (): Promise<Listing> => {
-    const rendered = await io.readPage({ source: "ozon", operation: "search", url: url.href, extractor, decode: fields => listing(fields, page, new Date().toISOString()) });
-    if (rendered.status === "ok") return rendered.data;
+    const rendered = await io.readPage({ source: "ozon", operation: "search", url: url.href, ozonBrand: explicitOzonBrand(query, page), extractor, decode: fields => listing(fields, page, new Date().toISOString()) });
+    if (rendered.status === "ok") {
+      if (rendered.url && new URL(rendered.url).searchParams.has("brand")) rendered.data.reasons.push("Ozon сузил выдачу по бренду, совпадение проверяется по карточке");
+      return rendered.data;
+    }
     if (rendered.status === "paused") return { ...fail("manual_check", rendered.paused.reason), paused: rendered.paused };
     if (rendered.status === "stopped") return { ...fail("manual_check", rendered.reason), stopped: { reason: rendered.reason, evidence: rendered.evidence } };
     return fail(rendered.status, rendered.reason);

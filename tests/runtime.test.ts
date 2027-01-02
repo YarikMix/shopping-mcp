@@ -825,6 +825,20 @@ test("обычный товар Ozon подтверждает исходное �
   expect(result.comparison.available.length).toBe(1);
   expect(result.comparison.available[0]?.offer.variant).toBeNull();
 });
+for (const extra of ["secret-fixture", "constructor", "__proto__"]) test(`отказ первого адреса Ozon безопасен во всём результате: ${extra}`, async () => {
+  const requests: string[] = [];
+  const b = boundary({ landing: requested => `https://www.ozon.ru/category/secret-fixture/?text=${encodeURIComponent(requested.searchParams.get("text")!)}&category_was_predicted=true&deny_category_prediction=true&${extra}=secret-fixture` });
+  const result = await withPublic(() => runShopping(b.tool, syrup), 0, false, { requests, search: () => ({ items: [], mode: "render" }) });
+  expect(result.state).toBe("stopped");
+  expect(result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: "guard:list_pages:first_url_rejected" }));
+  expect(result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "ozon_route", value: "search:category_one" }));
+  expect(result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "ozon_reason", value: "unknown_parameter" }));
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(b.events.filter(event => event === "new_page")).toHaveLength(1);
+  expect(b.events).not.toContain("evaluate_script");
+  expect(b.events).not.toContain("close_page");
+  expect(requests).toHaveLength(1);
+});
 const selectedQuery: Query = { ...query, sources: ["ozon"], selection: { kind: "product", models: ["Acme C20", "Acme C25"] } };
 const firstModelItems = Array.from({ length: 5 }, (_, i) => ({ sku: String(123 + i), title: "Acme C20", seller: `s${i}` }));
 const secondModelItem = { sku: "128", title: "Acme C25", seller: "s5" };
@@ -1148,6 +1162,68 @@ for (const decision of ["continue", "cancel"] as const) test(`пауза рас�
     }
     expect(searches).toEqual([["сироп Barline Ваниль 375 мл", 1], ["сироп Ваниль", 1]]);
   }, 0, false, { search: (text, page) => { searches.push([text, page]); return { ...search(text, page), mode: text === syrup.text ? undefined : "render" }; } });
+});
+test("бренд-фильтр сохраняет охват и не подтверждает другую марку", async () => {
+  const q: Query = { text: "сироп Acme", city: "Москва", sources: ["ozon"], requirements: [{ field: "Бренд", value: "Acme" }] };
+  const search: SearchPages = (_text, page) => ({ items: Array.from({ length: page === 1 ? 2 : 4 }, (_, index) => ({ sku: String((page === 1 ? 701 : 703) + index), title: "сироп Acme" })), next: true, mode: "render" });
+  const cards = Object.fromEntries(Array.from({ length: 6 }, (_, index) => [String(701 + index), { title: "сироп Other", properties: [["Бренд", "Other"]] }]));
+  const requests: string[] = [];
+  const b = boundary({ search, cards, skuFromUrl: true, landing: url => {
+    if (url.pathname === "/search/" && url.searchParams.get("page") === "1") return "https://www.ozon.ru/search/?text=сироп+Acme&from_global=true&deny_category_prediction=true&brand_was_predicted=true&brand=123";
+    return url.href;
+  } });
+  const result = await withPublic(() => runShopping(b.tool, q), 0, false, { search, requests });
+  expect(result.state).toBe("complete");
+  expect(result.coverage[0]).toMatchObject({ pages: 2, checkedCards: 5, limited: true });
+  expect(result.coverage[0]?.reasons).toContain("Ozon сузил выдачу по бренду, совпадение проверяется по карточке");
+  expect(result.comparison.available).toEqual([]);
+  expect(result.comparison.offers.every(item => item.status === "rejected")).toBe(true);
+  expect(requests).toHaveLength(2);
+  expect(requests.join(" ")).not.toContain("brand");
+  expect(JSON.stringify(result)).not.toContain("brand=123");
+});
+test("продолжение капчи бренд-профиля возвращается в адаптер с оговоркой", async () => {
+  const q: Query = { text: "сироп Acme", city: "Москва", sources: ["ozon"], requirements: [{ field: "Бренд", value: "Acme" }] };
+  const landing = "https://www.ozon.ru/search/?text=сироп+Acme&from_global=true&deny_category_prediction=true&brand_was_predicted=true&brand=123";
+  const search: SearchPages = () => ({ items: [], mode: "render" });
+  const b = boundary({ search, pauseCard: new URL(landing).href, landing: () => landing });
+  const requests: string[] = [];
+  await withPublic(async () => {
+    const paused = await runShopping(b.tool, q);
+    expect(paused.state).toBe("paused");
+    expect(b.pages.size).toBe(1);
+    b.clear();
+    const result = await resumeShopping(b.tool, "continue");
+    expect(result?.state).toBe("complete");
+    expect(result?.coverage[0]?.reasons.filter(reason => reason === "Ozon сузил выдачу по бренду, совпадение проверяется по карточке")).toHaveLength(1);
+    expect(b.events.filter(event => event === "new_page")).toHaveLength(1);
+    expect(JSON.stringify(result)).not.toContain("brand=123");
+  }, 0, false, { requests, search });
+  expect(requests).toHaveLength(1);
+});
+for (const filtered of [false, true]) test(`расширение сравнивает фактический text, фильтр=${filtered}`, async () => {
+  const searches: string[] = [];
+  const search: SearchPages = () => ({ items: [], mode: "render" });
+  const q: Query = { ...syrup, requirements: [...syrup.requirements, { field: "Бренд", value: "Barline" }] };
+  const b = boundary({ search, landing: url => {
+    if (url.searchParams.get("text") === syrup.text) return url.href;
+    if (filtered) return `https://www.ozon.ru/search/?text=${encodeURIComponent(url.searchParams.get("text")!)}&from_global=true&deny_category_prediction=true&brand_was_predicted=true&brand=123`;
+    return `https://www.ozon.ru/search/?text=${encodeURIComponent(syrup.text!)}&from_global=true`;
+  } });
+  const result = await withPublic(() => runShopping(b.tool, q), 0, false, { search: (text, page) => { searches.push(text); return search(text, page); } });
+  expect(result.state).toBe("stopped");
+  if (!filtered) expect(result.stop?.evidence.some(item => item.value === "text_changed")).toBe(true);
+  expect(searches).toEqual([syrup.text!, syrup.alternatives!.widerText]);
+  expect(openedSkus(b.events)).toEqual([]);
+});
+test("отказ точного бренд-профиля не запускает расширение", async () => {
+  const requests: string[] = [];
+  const search: SearchPages = () => ({ items: [], mode: "render" });
+  const b = boundary({ search, landing: url => url.href + "&brand=123" });
+  const result = await withPublic(() => runShopping(b.tool, syrup), 0, false, { requests, search });
+  expect(result.state).toBe("stopped");
+  expect(requests).toHaveLength(1);
+  expect(openedSkus(b.events)).toEqual([]);
 });
 function openedSkus(events: string[]) {
   return events.flatMap(event => /^https:\/\/www\.ozon\.ru\/product\//.test(event) ? [new URL(event).pathname.match(/(\d+)\/$/)![1]] : []);

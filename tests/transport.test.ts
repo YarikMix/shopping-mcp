@@ -696,8 +696,160 @@ function landingFixture(initial: string, landing: string, snapshot = landing, af
   }
   return f;
 }
+const brandSearch = "https://www.ozon.ru/search/?text=сироп+Acme&page=1";
+const brandLanding = "https://www.ozon.ru/search/?text=сироп+Acme&from_global=true&deny_category_prediction=true&brand_was_predicted=true&brand=123";
+for (const brand of ["Acme", "ＡＣＭＥ", " acme "]) test(`предсказанный бренд допускается только как целое обозначение ${brand}`, async () => {
+  const f = landingFixture(brandSearch, brandLanding);
+  expect((await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: brandSearch, identity: undefined, ozonBrand: brand })).status).toBe("ok");
+  expect(f.wasEvaluated()).toBe(true);
+});
+for (const text of ["сиропAcme", "сироп Acme2", "сироп ЖAcme", "сироп AcmeЖ", "сироп 𐐀Acme", "сироп Acme𐐀"]) test(`Unicode границы бренда ${text}`, async () => {
+  const initial = new URL(brandSearch);
+  initial.searchParams.set("text", text);
+  const landing = new URL(brandLanding);
+  landing.searchParams.set("text", text);
+  const f = landingFixture(initial.href, landing.href);
+  expect((await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: initial.href, identity: undefined, ozonBrand: "Acme" })).status).toBe("stopped");
+  expect(f.wasEvaluated()).toBe(false);
+});
+test("бренд допускает эквивалентное кодирование и порядок только при первом наблюдении", async () => {
+  const landing = "https://www.ozon.ru/search/?brand=123&brand_was_predicted=true&deny_category_prediction=true&from_global=true&text=%D1%81%D0%B8%D1%80%D0%BE%D0%BF%20Acme";
+  const f = landingFixture(brandSearch, landing);
+  expect((await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: brandSearch, identity: undefined, ozonBrand: "Acme" })).status).toBe("ok");
+});
+for (const brand of [undefined, "", "Acm", "сироп Acme extra", "Other"]) test(`фильтр не доказывает явный бренд ${brand}`, async () => {
+  const f = landingFixture(brandSearch, brandLanding);
+  expect((await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: brandSearch, identity: undefined, ozonBrand: brand })).status).toBe("stopped");
+  expect(f.wasEvaluated()).toBe(false);
+});
+for (const key of ["text", "from_global", "deny_category_prediction", "brand_was_predicted", "brand"]) for (const mutation of ["missing", "invalid", "duplicate"]) test(`обязательный бренд-профиль ${key} ${mutation}`, async () => {
+  const landing = new URL(brandLanding);
+  if (mutation === "missing") landing.searchParams.delete(key);
+  if (mutation === "invalid") landing.searchParams.set(key, "secret-fixture");
+  if (mutation === "duplicate") landing.searchParams.append(key, landing.searchParams.get(key)!);
+  const f = landingFixture(brandSearch, landing.href);
+  const result = await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: brandSearch, identity: undefined, ozonBrand: "Acme" });
+  expect(result.status).toBe("stopped");
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(f.wasEvaluated()).toBe(false);
+});
+for (const suffix of ["&page=1", "&__rr=1", "&abt_att=1", "&category_was_predicted=true", "&seller=secret-fixture", "&constructor=secret-fixture", "&__proto__=secret-fixture"]) test(`бренд-профиль не принимает лишние ключи ${suffix}`, async () => {
+  const f = landingFixture(brandSearch, brandLanding + suffix);
+  const result = await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: brandSearch, identity: undefined, ozonBrand: "Acme" });
+  expect(result.status).toBe("stopped");
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(f.wasEvaluated()).toBe(false);
+});
+test("полный выход из фильтра сохраняет прежний общий поиск", async () => {
+  const landing = "https://www.ozon.ru/search/?text=сироп+Acme&from_global=true";
+  const f = landingFixture(brandSearch, landing);
+  expect((await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: brandSearch, identity: undefined, ozonBrand: "Acme" })).status).toBe("ok");
+});
+test("пятнадцать цифр бренда допускаются без числового преобразования", async () => {
+  const landing = brandLanding.replace("brand=123", "brand=123456789012345");
+  const f = landingFixture(brandSearch, landing);
+  expect((await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: brandSearch, identity: undefined, ozonBrand: "Acme" })).status).toBe("ok");
+});
+test("бренд-профиль сохраняет закрепление через паузу", async () => {
+  const { resumePage } = await browser();
+  const request = { ...pageRequest, operation: "search" as const, url: brandSearch, identity: undefined, ozonBrand: "Acme" };
+  const paused = await readPreparedPage(landingFixture(brandSearch, brandLanding, brandLanding, brandLanding, "captcha").tool, request);
+  expect(paused.status).toBe("paused");
+  if (paused.status !== "paused") return;
+  const same = landingFixture(brandSearch, brandLanding, brandLanding, brandLanding, undefined, true);
+  expect((await resumePage(same.tool, paused.paused)).status).toBe("ok");
+  const changed = brandLanding.replace("brand=123", "brand=456");
+  const f = landingFixture(brandSearch, changed, changed, changed, undefined, true);
+  const result = await resumePage(f.tool, paused.paused);
+  expect(result.status).toBe("stopped");
+  expect(f.wasEvaluated()).toBe(false);
+  expect(f.calls.filter(call => call.name.endsWith("new_page") || call.name.endsWith("close_page"))).toEqual([]);
+});
+for (const value of ["0", "01", "1234567890123456", "123,456"]) test(`формат ID бренда ограничен ${value}`, async () => {
+  const f = landingFixture(brandSearch, brandLanding.replace("brand=123", `brand=${value}`));
+  const result = await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: brandSearch, identity: undefined, ozonBrand: "Acme" });
+  expect(result.status).toBe("stopped");
+  if (result.status === "stopped") expect(result.evidence).toContainEqual(expect.objectContaining({ field: "ozon_parameters", value: "text:valid,from_global:valid,deny_category_prediction:valid,brand_was_predicted:valid,brand:invalid" }));
+});
+for (const phase of ["snapshot", "after", "appearance"]) test(`бренд закрепляется с первого наблюдения ${phase}`, async () => {
+  const changed = brandLanding.replace("brand=123", "brand=456");
+  const f = landingFixture(brandSearch, phase === "appearance" ? brandSearch : brandLanding, phase === "snapshot" ? changed : brandLanding, phase === "after" ? changed : brandLanding);
+  expect((await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: brandSearch, identity: undefined, ozonBrand: "Acme" })).status).toBe("stopped");
+  expect(f.wasEvaluated()).toBe(phase === "after");
+});
+test("бренд-профиль не становится входным URL и не заменяет page=2", async () => {
+  const { readAddress } = await http();
+  expect(readAddress({ source: "ozon", operation: "search", url: brandLanding })).toBeNull();
+  const f = landingFixture(brandSearch, brandLanding);
+  expect((await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: brandSearch.replace("page=1", "page=2"), identity: undefined, ozonBrand: "Acme" })).status).toBe("stopped");
+  expect(f.wasEvaluated()).toBe(false);
+});
 const ozonCategorySearch = "https://www.ozon.ru/search/?text=cable&page=1";
 const ozonCategoryLanding = "https://www.ozon.ru/category/cables-123/?category_was_predicted=true&deny_category_prediction=true&text=cable";
+for (const [suffix, reason, profile] of [
+  ["&secret-fixture=secret-fixture", "unknown_parameter", "text:valid,category_was_predicted:valid,deny_category_prediction:valid,unknown"],
+  ["&constructor=secret-fixture", "unknown_parameter", "text:valid,category_was_predicted:valid,deny_category_prediction:valid,unknown"],
+  ["&__proto__=secret-fixture", "unknown_parameter", "text:valid,category_was_predicted:valid,deny_category_prediction:valid,unknown"],
+  ["&%74ext=secret-fixture", "duplicate_parameter", "text:invalid,category_was_predicted:valid,deny_category_prediction:valid"],
+  ["&__rr=1&abt_att=1", "incompatible_parameters", "text:valid,category_was_predicted:valid,deny_category_prediction:valid,__rr:valid,abt_att:valid"],
+] as const) for (const snapshot of [false, true]) test(`Ozon безопасно объясняет отказ ${reason}, snapshot=${snapshot}, ${suffix}`, async () => {
+  const landing = ozonCategoryLanding + suffix;
+  const f = landingFixture(ozonCategorySearch, snapshot ? ozonCategorySearch : landing, landing);
+  const result = await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: ozonCategorySearch, identity: undefined });
+  expect(result.status).toBe("stopped");
+  if (result.status !== "stopped") return;
+  const values = result.evidence.map(item => item.value);
+  expect(values).toContain(snapshot ? "guard:take_snapshot:snapshot_url_mismatch" : "guard:list_pages:first_url_rejected");
+  expect(values).toContain("search:category_one");
+  expect(values).toContain(reason);
+  expect(values).toContain(profile);
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(f.wasEvaluated()).toBe(false);
+  expect(f.calls.filter(call => call.name.endsWith("close_page"))).toEqual([]);
+});
+for (const [landing, reason, profile] of [
+  [ozonCategoryLanding.replace("text=cable", "text=secret-fixture"), "text_changed", "text:invalid,category_was_predicted:valid,deny_category_prediction:valid"],
+  [ozonCategoryLanding.replace("category_was_predicted=true&", ""), "required_flag", "text:valid,deny_category_prediction:valid"],
+  ["https://www.ozon.ru/search/?page=1", "text_missing", "page:valid"],
+  ["https://www.ozon.ru/search/?text=cable&page=2", "page_changed", "text:valid,page:invalid"],
+] as const) test(`Ozon фиксирует ${reason} без значения назначения`, async () => {
+  const f = landingFixture(ozonCategorySearch, landing);
+  const result = await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: ozonCategorySearch, identity: undefined });
+  expect(result.status).toBe("stopped");
+  if (result.status !== "stopped") return;
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "ozon_reason", value: reason }));
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "ozon_parameters", value: profile }));
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(f.wasEvaluated()).toBe(false);
+});
+for (const lost of [false, true]) test(`Ozon не классифицирует чужое назначение или потерянную цель: ${lost}`, async () => {
+  const f = landingFixture(ozonCategorySearch, "https://example.org/secret-fixture/?text=secret-fixture");
+  if (lost) {
+    const list = f.tool.mcp__chrome_devtools_list_pages;
+    f.tool.mcp__chrome_devtools_list_pages = async args => {
+      const result = await list(args) as { details: { structuredContent: { pages: unknown[] } } };
+      result.details.structuredContent.pages = [];
+      return result;
+    };
+  }
+  const result = await readPreparedPage(f.tool, { ...pageRequest, operation: "search", url: ozonCategorySearch, identity: undefined });
+  expect(result.status).toBe("stopped");
+  if (result.status !== "stopped") return;
+  expect(result.evidence.filter(item => item.field.startsWith("ozon_"))).toEqual([]);
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(f.wasEvaluated()).toBe(false);
+});
+for (const suffix of ["&secret-fixture=secret-fixture", "&seller=secret-fixture"]) test(`Ozon карточка не меняет продавца при отказе ${suffix}`, async () => {
+  const initial = request.url + "?seller=s";
+  const f = landingFixture(initial, initial + "&sh=abc" + suffix);
+  const result = await readPreparedPage(f.tool, { ...pageRequest, url: initial, identity: undefined });
+  expect(result.status).toBe("stopped");
+  if (result.status !== "stopped") return;
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "ozon_route", value: "card:product" }));
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "ozon_reason", value: suffix.includes("seller") ? "duplicate_parameter" : "unknown_parameter" }));
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(f.wasEvaluated()).toBe(false);
+});
 for (const [name, initial, landing] of [
   ["вторая страница", ozonCategorySearch.replace("page=1", "page=2"), ozonCategoryLanding],
   ["нет страницы", ozonCategorySearch.replace("&page=1", ""), ozonCategoryLanding],
@@ -881,8 +1033,14 @@ for (const landing of [
   const same = landingFixture(initial, landing, landing, landing, undefined, true);
   expect((await resumePage(same.tool, paused.paused)).status).toBe("ok");
   const f = landingFixture(initial, initial, initial, initial, undefined, true);
-  expect((await resumePage(f.tool, paused.paused)).status).toBe("stopped");
+  const resumed = await resumePage(f.tool, paused.paused);
+  expect(resumed.status).toBe("stopped");
+  if (resumed.status === "stopped") {
+    expect(resumed.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: "guard:list_pages:href_changed" }));
+    expect(resumed.evidence.filter(item => item.field.startsWith("ozon_"))).toEqual([]);
+  }
   expect(f.wasEvaluated()).toBe(false);
+  expect(f.calls.filter(call => call.name.endsWith("new_page") || call.name.endsWith("close_page"))).toEqual([]);
   const drift = landingFixture(initial, landing, landing, initial);
   expect((await readPage(drift.tool, { ...pageRequest, url: initial, operation: "search", identity: undefined })).status).toBe("stopped");
 });

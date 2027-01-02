@@ -95,6 +95,65 @@ function fixture(body: unknown, pageBody: unknown = card()) {
 }
 
 describe("Ozon", () => {
+  const brandQuery: Query = { text: "сироп Acme", city: "Казань", requirements: [{ field: "Бренд", value: "Acme" }] };
+  const predictedBrand = "https://www.ozon.ru/search/?text=сироп+Acme&from_global=true&deny_category_prediction=true&brand_was_predicted=true&brand=123";
+  for (const requirements of [[{ field: "Бренд", value: "Acme" }], [{ field: "бренд", value: " ＡＣＭＥ " }, { field: "БРЕНД", value: "acme" }]]) test("фильтр бренда сохраняет оговорку и чистую пагинацию", async () => {
+    const f = fixture({}, search([tile("789")], "/search/?text=сироп+Acme&page=2"));
+    f.setLanding(predictedBrand);
+    const first = await searchOzon({ ...brandQuery, requirements }, 1, f.io);
+    expect(first.status).toBe("candidates");
+    expect(first.reasons).toContain("Ozon сузил выдачу по бренду, совпадение проверяется по карточке");
+    expect(first.hasNextPage).toBe(true);
+    expect(JSON.stringify(first)).not.toContain("brand=123");
+    f.setLanding("https://www.ozon.ru/search/?text=сироп+Acme&page=2");
+    await searchOzon(brandQuery, 2, f.io);
+    expect(f.calls.page.at(-1)).toBe("https://www.ozon.ru/search/?text=%D1%81%D0%B8%D1%80%D0%BE%D0%BF+Acme&page=2");
+  });
+  for (const requirements of [[], [{ field: "Бренд", value: "Other" }], [{ field: "Бренд", value: "Acme" }, { field: "бренд", value: "Other" }], [{ field: "Бренд", value: "" }]]) test("нет согласованного явного бренда, нет допуска", async () => {
+    const f = fixture({}, search());
+    f.setLanding(predictedBrand);
+    expect((await searchOzon({ ...brandQuery, requirements }, 1, f.io)).status).toBe("manual_check");
+    expect(f.calls.scripts).toEqual([]);
+  });
+  for (const models of [[], ["Acme"]]) test(`alternatives без требования нуждается в непустом selection ${models}`, async () => {
+    const f = fixture({}, search());
+    f.setLanding(predictedBrand);
+    const alternatives = { kind: "descriptive" as const, brand: "Acme", category: "сироп", exactText: "сироп Acme", widerText: "сироп", allowPack: false, allowBrand: true };
+    const result = await searchOzon({ ...brandQuery, requirements: [], alternatives, selection: { kind: "product", models } }, 1, f.io);
+    expect(result.status).toBe(models.length ? "candidates" : "manual_check");
+  });
+  for (const brand of ["Acme", "Other"]) test(`точное alternatives согласуется с требованиями ${brand}`, async () => {
+    const f = fixture({}, search());
+    f.setLanding(predictedBrand);
+    const alternatives = { kind: "descriptive" as const, brand, category: "сироп", exactText: "сироп Acme", widerText: "сироп", allowPack: false, allowBrand: true };
+    const result = await searchOzon({ ...brandQuery, alternatives, selection: { kind: "product", models: ["Acme"] } }, 1, f.io);
+    expect(result.status).toBe(brand === "Acme" ? "candidates" : "manual_check");
+  });
+  test("конфликт alternatives и требования запрещает фильтр без selection", async () => {
+    const f = fixture({}, search());
+    f.setLanding(predictedBrand);
+    const alternatives = { kind: "descriptive" as const, brand: "Other", category: "сироп", exactText: "сироп Acme", widerText: "сироп", allowPack: false, allowBrand: true };
+    expect((await searchOzon({ ...brandQuery, alternatives }, 1, f.io)).status).toBe("manual_check");
+    expect(f.calls.scripts).toEqual([]);
+  });
+  test("категория ведёт на чистую вторую страницу с сигналом третьей", async () => {
+    const f = fixture({}, search([tile()], "/search/?text=cable&page=2"));
+    f.setLanding("https://www.ozon.ru/category/cables/?text=cable&category_was_predicted=true&deny_category_prediction=true");
+    const first = await searchOzon({ ...query, text: "cable" }, 1, f.io);
+    expect(first.status).toBe("candidates");
+    expect(first.hasNextPage).toBe(true);
+    const secondFixture = fixture({}, search([tile()], "/search/?text=cable&page=3"));
+    const second = await searchOzon({ ...query, text: "cable" }, 2, secondFixture.io);
+    expect(second.hasNextPage).toBe(true);
+    expect(secondFixture.calls.page.at(-1)).toBe("https://www.ozon.ru/search/?text=cable&page=2");
+  });
+  test("расширенный текст не допускает фильтр даже с требованием Бренд", async () => {
+    const f = fixture({}, search());
+    f.setLanding(predictedBrand);
+    const alternatives = { kind: "descriptive" as const, brand: "Acme", category: "сироп", exactText: "сироп Acme Ваниль", widerText: "сироп Acme", allowPack: false, allowBrand: true };
+    expect((await searchOzon({ ...brandQuery, alternatives, selection: { kind: "product", models: ["Acme"] } }, 1, f.io)).status).toBe("manual_check");
+    expect(f.calls.scripts).toEqual([]);
+  });
   test("технические характеристики проходят настоящий verify без сертификации", async () => {
     const payload = card();
     payload.widgetStates["webShortCharacteristics-1"] = JSON.stringify({ characteristics: [
