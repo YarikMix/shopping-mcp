@@ -18,6 +18,18 @@ const safeErrorCodes: Record<string, true> = {
   BROWSER_POOL_CLOSED: true, BROWSER_BOOTSTRAP_FAILED: true, BROWSER_VERSION_MISMATCH: true, BROWSER_CATALOG_MISMATCH: true,
   BROWSER_PROFILE_UNSUPPORTED: true, INVALID_BROWSER_ARGUMENTS: true, EVALUATE_SCRIPT_SYNTAX_ERROR: true,
 };
+export type BrowserFailure = { status: "stopped"; reason: StopReason; diagnostics: { field: string; value: string }[] };
+export type BrowserBinding = { generation: string; release: Record<string, string> };
+type FailureCause = "invalid_request" | "missing_function" | "missing_grant" | "invalid_grants" | "malformed_response" |
+  "cancelled" | "exception" | "generation_changed" | "reconnected" | "invalid_release" | "release_changed" |
+  "target_lost" | "ownership_lost" | "origin_changed" | "first_url_rejected" | "href_changed" |
+  "snapshot_url_mismatch" | "document_changed" | "dialog" | "extraction_failed" | "decode_failed";
+// Стадии подтверждены протоколом ToolHandler и session-pool, неизвестные строки не отражаются
+const safeStages: Record<string, true> = { setup: true, admission: true, queue: true, availability: true, validation: true, response: true, tool: true };
+const validCreatedPage = (value: unknown): value is RecordValue & { id: number; targetId: string } =>
+  object(value) && Number.isSafeInteger(value.id) && (value.id as number) >= 0 &&
+  typeof value.targetId === "string" && !!value.targetId && !/[\s\x00-\x1f\x7f]/.test(value.targetId);
+
 const allowedFields: Record<string, true> = {
   source: true, status: true, offers: true, page: true, hasNextPage: true, checkedAt: true, reasons: true, evidence: true, offer: true,
   url: true, title: true, productId: true, sku: true, model: true, manufacturer: true, article: true, variant: true, variantDetails: true,
@@ -128,82 +140,150 @@ function firstArrival(input: PageRead, requested: URL, current: URL): boolean {
   return false;
 }
 
-export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T>): Promise<PageResult<T>> {
-  let operation = "get_server_version";
-  let evidenceUrl = "";
+function protocol(tool: Tool, required: string[], binding?: BrowserBinding, initialGeneration?: string) {
+  let operation = "none";
+  let requirement = "get_server_version";
   let failureCode: string | undefined;
   let failureOperation: string | undefined;
+  let creationReported = false;
+  let generation = binding?.generation ?? initialGeneration;
+  let grants: string[] | undefined;
+  let release: RecordValue | undefined = binding?.release;
+  const diagnostics: BrowserFailure["diagnostics"] = [];
+  const diagnostic = (source: "call" | "response" | "guard", cause: string) => {
+    diagnostics.push({ field: "browser_diagnostic", value: `${source}:${operation}:${cause}` });
+  };
+  const reject = (reason: StopReason, cause: FailureCause, source: "call" | "response" | "guard" = "guard"): never => {
+    diagnostic(source, cause);
+    return stop(reason);
+  };
+  const available = (name: string) => typeof tool[toolName(name)] === "function" && grants?.includes(toolName(name));
+  async function call(name: string, args: RecordValue = {}) {
+    requirement = name;
+    if (typeof tool[toolName(name)] !== "function") reject("unsupported", "missing_function");
+    if (grants && !available(name)) reject("permission_lost", "missing_grant");
+    operation = name;
+    let result: unknown;
+    try { result = await tool[toolName(name)]({ ...args, ...(generation ? { browserGeneration: generation } : {}) }); }
+    catch (error) { if (error instanceof Error && error.name === "AbortError") reject("cancelled", "cancelled", "call"); reject("uncertain_outcome", "exception", "call"); }
+    if (!object(result) || !object(result.details) || !object(result.details.structuredContent)) reject("unsupported", "malformed_response", "response");
+    const data = result.details.structuredContent;
+    if (name === "new_page") creationReported = validCreatedPage(data.createdPage);
+    if (result.hasError === true || result.isError === true || result.details.isError === true || data.errorCode !== undefined) {
+      failureCode = typeof data.errorCode === "string" && Object.hasOwn(safeErrorCodes, data.errorCode) ? data.errorCode : "unknown";
+      failureOperation = name;
+      let cause = failureCode;
+      if (failureCode === "unknown") cause = data.errorCode === undefined ? "missing_code" : "unknown_code";
+      diagnostic("response", cause);
+      if (object(data.diagnostic) && data.diagnostic.stage !== undefined) {
+        const stage = data.diagnostic.stage;
+        diagnostics.push({ field: "browser_stage", value: typeof stage === "string" && Object.hasOwn(safeStages, stage) ? stage : "unknown" });
+      }
+    }
+    const meta = data.agentBrowser;
+    if (!object(meta) || typeof meta.generation !== "string" || !meta.generation || meta.structured !== true) reject("unsupported", "malformed_response", "response");
+    if (generation && generation !== meta.generation) reject("generation_changed", "generation_changed");
+    if (data.reconnected === true) reject("generation_changed", "reconnected");
+    generation = meta.generation;
+    if (!Array.isArray(meta.tools) || !meta.tools.every(name => typeof name === "string")) reject("permission_lost", "invalid_grants");
+    grants = meta.tools as string[];
+    const missing = required.find(name => !available(name));
+    if (missing) {
+      requirement = missing;
+      // Подготовленный путь сохраняет явный отказ даже при неполном снимке прав
+      if (binding && (failureCode === "PERMISSION_DENIED" || failureCode === "CANCELLED")) {
+        diagnostic("guard", typeof tool[toolName(missing)] !== "function" ? "missing_function" : "missing_grant");
+        stop(failureCode === "PERMISSION_DENIED" ? "denied" : "cancelled");
+      }
+      reject("permission_lost", typeof tool[toolName(missing)] !== "function" ? "missing_function" : "missing_grant");
+    }
+    if (failureCode !== undefined) {
+      if (failureCode === "PERMISSION_DENIED") stop("denied");
+      if (failureCode === "CANCELLED") stop("cancelled");
+      stop("uncertain_outcome");
+    }
+    return { data, raw: result.details.rawContent };
+  }
+  async function version(preparing = false) {
+    const { data } = await call("get_server_version");
+    if (
+      typeof data.upstreamVersion !== "string" || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(data.upstreamVersion) ||
+      typeof data.sourceCommit !== "string" || !/^[a-fA-F0-9]{40}$/.test(data.sourceCommit) ||
+      data.pluginVersion !== `${data.upstreamVersion}-y.${data.sourceCommit.slice(0, 7)}` || data.buildKind !== "release" ||
+      ((preparing || binding) && !/^1\.17\./.test(data.upstreamVersion))
+    ) reject("unsupported", "invalid_release");
+    if (release && releaseKeys.some(key => release![key] !== data[key])) reject("unsupported", "release_changed");
+    release = Object.fromEntries(releaseKeys.map(key => [key, data[key]]));
+    return data;
+  }
+  async function mine() {
+    const { data } = await call("list_pages", { ownership: "mine" });
+    if (data.pages === undefined) return [];
+    if (!Array.isArray(data.pages)) reject("unsupported", "malformed_response", "response");
+    return data.pages;
+  }
+  return {
+    call, version, mine, reject, diagnostics,
+    get generation() { return generation; },
+    get binding(): BrowserBinding { return { generation: generation!, release: release as Record<string, string> }; },
+    get operation() { return operation; },
+    get requirement() { return requirement; },
+    get failureCode() { return failureCode; },
+    get failureOperation() { return failureOperation; },
+    get creationReported() { return creationReported; },
+    extraction() { operation = "evaluate_script"; requirement = operation; },
+  };
+}
+function browserRequirement(requirement: string) {
+  return {
+    field: "browser_requirement",
+    value: `${requirement}: нужен совместимый нативный плагин со structuredContent, текущими grants и browserGeneration; JavaScript требует права evaluate_script и явного pageId`,
+  };
+}
+const allOperations = ["get_server_version", "list_pages", "take_snapshot", "evaluate_script", "new_page", "close_page"];
+export async function checkBrowser(tool: Tool, binding?: BrowserBinding): Promise<BrowserBinding | BrowserFailure> {
+  const p = protocol(tool, binding ? allOperations : ["get_server_version"], binding);
+  try {
+    const data = await p.version(true);
+    if (binding) {
+      if (!object(data.agentBrowser) || data.agentBrowser.background !== true) p.reject("unsupported", "malformed_response", "response");
+      await p.mine();
+    }
+    return p.binding;
+  } catch (error) {
+    // Без адреса магазина свидетельство не получает фиктивный URL
+    const reason = error instanceof Stop ? error.reason : "uncertain_outcome";
+    if (reason === "unsupported" || reason === "permission_lost") p.diagnostics.push(browserRequirement(p.requirement));
+    if (p.failureCode === "PERMISSION_DENIED") return { status: "stopped", reason: "denied", diagnostics: p.diagnostics };
+    if (p.failureCode === "CANCELLED") return { status: "stopped", reason: "cancelled", diagnostics: p.diagnostics };
+    return { status: "stopped", reason, diagnostics: p.diagnostics };
+  }
+}
+export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T>, binding?: BrowserBinding): Promise<PageResult<T>> {
+  const p = protocol(tool, ["get_server_version", "list_pages", "take_snapshot", "evaluate_script", ...(!input.identity ? ["new_page", "close_page"] : [])], binding, input.identity?.browserGeneration);
+  const { call, version, mine, reject, diagnostics } = p;
+  let evidenceUrl = "";
   try {
     const url = readAddress(input);
-    if (!url || typeof input.extractor !== "string" || !input.extractor.trim() || input.extractor.length > 100_000 || typeof input.decode !== "function") stop("unsupported");
+    if (!url || typeof input.extractor !== "string" || !input.extractor.trim() || input.extractor.length > 100_000 || typeof input.decode !== "function") reject("unsupported", "invalid_request");
     evidenceUrl = `${url.origin}${url.pathname}${url.search}`;
     const request = { ...input, identity: input.identity ? { ...input.identity } : undefined };
     let identity = request.identity;
-    if (identity && identity.origin !== url.origin) stop("origin_changed");
-    let generation = identity?.browserGeneration;
-    let grants: string[] | undefined;
-    let release: RecordValue | undefined;
-    const required = ["get_server_version", "list_pages", "take_snapshot", "evaluate_script", ...(!identity ? ["new_page", "close_page"] : [])];
-    const available = (name: string) => typeof tool[toolName(name)] === "function" && grants?.includes(toolName(name));
-    async function call(name: string, args: RecordValue = {}) {
-      operation = name;
-      if (typeof tool[toolName(name)] !== "function") stop("unsupported");
-      if (grants && !available(name)) stop("permission_lost");
-      let result: unknown;
-      try { result = await tool[toolName(name)]({ ...args, ...(generation ? { browserGeneration: generation } : {}) }); }
-      catch (error) { if (error instanceof Error && error.name === "AbortError") stop("cancelled"); stop("uncertain_outcome"); }
-      if (!object(result) || !object(result.details) || !object(result.details.structuredContent)) stop("unsupported");
-      const data = result.details.structuredContent;
-      if (result.hasError === true || result.isError === true || result.details.isError === true || data.errorCode !== undefined) {
-        failureCode = typeof data.errorCode === "string" && Object.hasOwn(safeErrorCodes, data.errorCode) ? data.errorCode : "unknown";
-        failureOperation = name;
-      }
-      const meta = data.agentBrowser;
-      if (!object(meta) || typeof meta.generation !== "string" || !meta.generation || meta.structured !== true) stop("unsupported");
-      if ((generation && generation !== meta.generation) || data.reconnected === true) stop("generation_changed");
-      generation = meta.generation;
-      if (!Array.isArray(meta.tools) || !meta.tools.every(name => typeof name === "string")) stop("permission_lost");
-      grants = meta.tools as string[];
-      const missing = required.find(name => !available(name));
-      if (missing) { operation = missing; stop("permission_lost"); }
-      if (failureCode !== undefined) {
-        if (failureCode === "PERMISSION_DENIED") stop("denied");
-        if (failureCode === "CANCELLED") stop("cancelled");
-        stop("uncertain_outcome");
-      }
-      return { data, raw: result.details.rawContent };
-    }
-    async function version() {
-      const { data } = await call("get_server_version");
-      if (
-        typeof data.upstreamVersion !== "string" || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(data.upstreamVersion) ||
-        typeof data.sourceCommit !== "string" || !/^[a-fA-F0-9]{40}$/.test(data.sourceCommit) ||
-        data.pluginVersion !== `${data.upstreamVersion}-y.${data.sourceCommit.slice(0, 7)}` || data.buildKind !== "release"
-      ) stop("unsupported");
-      if (release && releaseKeys.some(key => release![key] !== data[key])) stop("unsupported");
-      release = Object.fromEntries(releaseKeys.map(key => [key, data[key]]));
-      return data;
-    }
-    async function mine() {
-      const { data } = await call("list_pages", { ownership: "mine" });
-      if (data.pages === undefined) return [];
-      if (!Array.isArray(data.pages)) stop("unsupported");
-      return data.pages;
-    }
+    if (identity && identity.origin !== url.origin) reject("origin_changed", "origin_changed");
     function verify(pages: unknown[]) {
-      if (!identity) stop("target_lost");
+      if (!identity) reject("target_lost", "target_lost");
       const matches = pages.filter(page => object(page) && page.targetId === identity!.targetId);
-      if (matches.length !== 1 || !object(matches[0]) || matches[0].id !== identity.pageId) stop("target_lost");
+      if (matches.length !== 1 || !object(matches[0]) || matches[0].id !== identity.pageId) reject("target_lost", "target_lost");
       const page = matches[0];
-      if (!object(page.ownership) || page.ownership.state !== "self") stop("ownership_lost");
-      if (typeof page.url !== "string") stop("origin_changed");
+      if (!object(page.ownership) || page.ownership.state !== "self") reject("ownership_lost", "ownership_lost");
+      if (typeof page.url !== "string") reject("origin_changed", "origin_changed");
       let current: URL;
-      try { current = new URL(page.url); } catch { return stop("origin_changed"); }
-      if (current.origin !== identity.origin) stop("origin_changed");
-      if (acceptedHref ? current.href !== acceptedHref : !firstArrival(input, url!, current)) stop("uncertain_outcome");
+      try { current = new URL(page.url); } catch { return reject("origin_changed", "origin_changed"); }
+      if (current.origin !== identity.origin) reject("origin_changed", "origin_changed");
+      if (acceptedHref ? current.href !== acceptedHref : !firstArrival(input, url!, current)) reject("uncertain_outcome", acceptedHref ? "href_changed" : "first_url_rejected");
       // Точный DNS-поиск фиксируется уже по первому наблюдению, до корня снимка
       if (input.source === "dns" && input.operation === "search" && input.exactModel !== undefined) acceptedHref = current.href;
-      if (page.dialog !== undefined && page.dialog !== null) stop("uncertain_outcome");
+      if (page.dialog !== undefined && page.dialog !== null) reject("uncertain_outcome", "dialog");
     }
     const pausedDocument = pausedDocuments.get(input);
     let documentId = pausedDocument?.documentId;
@@ -212,17 +292,18 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
       verify(await mine());
       const { data } = await call("take_snapshot", { pageId: identity!.pageId });
       const root = data.snapshot;
-      if (!object(root) || root.role !== "RootWebArea" || typeof root.id !== "string" || !root.id || typeof root.url !== "string") stop("unsupported");
-      const snapshotUrl = new URL(root.url);
-      if (snapshotUrl.origin !== identity!.origin) stop("origin_changed");
-      if (acceptedHref ? snapshotUrl.href !== acceptedHref : !firstArrival(input, url!, snapshotUrl)) stop("uncertain_outcome");
-      if (documentId !== undefined && root.id !== documentId) stop("uncertain_outcome");
+      if (!object(root) || root.role !== "RootWebArea" || typeof root.id !== "string" || !root.id || typeof root.url !== "string") reject("unsupported", "malformed_response", "response");
+      let snapshotUrl: URL;
+      try { snapshotUrl = new URL(root.url); } catch { return reject("uncertain_outcome", "snapshot_url_mismatch"); }
+      if (snapshotUrl.origin !== identity!.origin) reject("origin_changed", "origin_changed");
+      if (acceptedHref ? snapshotUrl.href !== acceptedHref : !firstArrival(input, url!, snapshotUrl)) reject("uncertain_outcome", "snapshot_url_mismatch");
+      if (documentId !== undefined && root.id !== documentId) reject("uncertain_outcome", "document_changed");
       documentId = root.id;
       acceptedHref = snapshotUrl.href;
       const pending = [root];
       while (pending.length) {
         const node = pending.pop()!;
-        if (node.role === "dialog" || node.role === "alertdialog") stop("uncertain_outcome");
+        if (node.role === "dialog" || node.role === "alertdialog") reject("uncertain_outcome", "dialog");
         if (node !== root && ["RootWebArea", "Iframe", "iframe"].includes(String(node.role))) continue;
         if (Array.isArray(node.children)) for (const child of node.children) if (object(child)) pending.push(child);
       }
@@ -232,12 +313,12 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
     const pages = await mine();
     if (identity) verify(pages);
     else {
-      if (!object(initialVersion.agentBrowser) || initialVersion.agentBrowser.background !== true) stop("unsupported");
+      if (!object(initialVersion.agentBrowser) || initialVersion.agentBrowser.background !== true) reject("unsupported", "malformed_response", "response");
       const { data } = await call("new_page", { url: url.href, timeout: 15_000 });
       const created = data.createdPage;
-      if (!object(created) || !Number.isSafeInteger(created.id) || (created.id as number) < 0 || typeof created.targetId !== "string" || !created.targetId || /[\s\x00-\x1f\x7f]/.test(created.targetId)) stop("target_lost");
-      if (pages.some(page => object(page) && (page.id === created.id || page.targetId === created.targetId))) stop("target_lost");
-      identity = { targetId: created.targetId, pageId: created.id as number, browserGeneration: generation!, origin: url.origin };
+      if (!validCreatedPage(created)) reject("target_lost", "target_lost");
+      if (pages.some(page => object(page) && (page.id === created.id || page.targetId === created.targetId))) reject("target_lost", "target_lost");
+      identity = { targetId: created.targetId, pageId: created.id, browserGeneration: p.generation!, origin: url.origin };
       const owned = temporary.get(tool) ?? new Set<string>();
       owned.add(identityKey(identity));
       temporary.set(tool, owned);
@@ -253,21 +334,24 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
     if (typeof raw === "string") text = raw;
     else if (Array.isArray(raw)) text = raw.filter(object).filter(part => part.type === "text").map(part => part.text).filter((part): part is string => typeof part === "string").join("\n");
     const matches = [...text.matchAll(/Script ran on page and returned:\s*```json\s*\n([\s\S]*?)\n```/g)];
-    if (matches.length !== 1 || matches[0][1].length > 1024 * 1024) stop("unsupported");
+    // Проверки после evaluate не меняют источник ошибки извлечения
+    p.extraction();
+    if (matches.length !== 1 || matches[0][1].length > 1024 * 1024) reject("unsupported", "extraction_failed", "response");
     let payload: unknown;
-    try { payload = JSON.parse(matches[0][1]); } catch { return stop("unsupported"); }
-    if (!object(payload) || payload.origin !== identity.origin) stop("origin_changed");
+    try { payload = JSON.parse(matches[0][1]); } catch { return reject("unsupported", "extraction_failed", "response"); }
+    if (!object(payload) || payload.origin !== identity.origin) reject("origin_changed", "origin_changed");
     const checkedAt = new Date().toISOString();
     if (payload.status === "captcha" || payload.status === "login") {
       const pausedRequest = { ...request, identity };
       pausedDocuments.set(pausedRequest, { documentId: documentId!, href: acceptedHref! });
       return { status: "paused", paused: { identity, request: pausedRequest, reason: payload.status, checkedAt, evidence: [] } };
     }
-    if (payload.status === "dialog") stop("uncertain_outcome");
-    if (payload.status !== "ok") stop("unsupported");
-    const decoded = request.decode(fields(payload.data));
-    const data = fields(decoded) as T;
-    if (!object(data) || typeof data.status !== "string" || !["ok", "candidates", "empty", "blocked", "manual_check", "unrecognized", "technical_error", "confirmed", "not_found", "unavailable", "mismatch"].includes(data.status)) stop("unsupported");
+    if (payload.status === "dialog") reject("uncertain_outcome", "dialog");
+    if (payload.status !== "ok") reject("unsupported", "extraction_failed", "response");
+    let data: T;
+    try { data = fields(request.decode(fields(payload.data))) as T; }
+    catch (error) { return reject(error instanceof Stop ? error.reason : "uncertain_outcome", "decode_failed"); }
+    if (!object(data) || typeof data.status !== "string" || !["ok", "candidates", "empty", "blocked", "manual_check", "unrecognized", "technical_error", "confirmed", "not_found", "unavailable", "mismatch"].includes(data.status)) reject("unsupported", "decode_failed");
     if (temporary.get(tool)?.has(identityKey(identity))) {
       verify(await mine());
       await call("close_page", { pageId: identity.pageId });
@@ -276,24 +360,29 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
     return { status: "ok", data, identity, checkedAt, url: acceptedHref };
   } catch (error) {
     const reason = error instanceof Stop ? error.reason : "uncertain_outcome";
+    const { operation, requirement, failureCode, failureOperation, creationReported } = p;
+    if (operation === "new_page") diagnostics.push({ field: "browser_created", value: creationReported ? "reported" : "unknown" });
     const evidence = [];
     if (evidenceUrl && (reason === "unsupported" || reason === "permission_lost")) evidence.push({
-      field: "browser_requirement",
-      value: `${operation}: нужен совместимый нативный плагин со structuredContent, текущими grants и browserGeneration; JavaScript требует права evaluate_script и явного pageId`,
+      ...browserRequirement(requirement),
       url: evidenceUrl,
       checkedAt: new Date().toISOString(),
     });
     if (evidenceUrl && (failureCode !== undefined || reason === "uncertain_outcome" || reason === "denied")) evidence.push({
       field: "browser_operation", value: `${failureOperation ?? operation}: ${failureCode ?? reason}`, url: evidenceUrl, checkedAt: new Date().toISOString(),
     });
+    if (evidenceUrl) {
+      const checkedAt = new Date().toISOString();
+      for (const item of diagnostics) evidence.push({ ...item, url: evidenceUrl, checkedAt });
+    }
     return { status: "stopped", reason, evidence };
   }
 }
 
-export async function resumePage(tool: Tool, paused: PausedPage): Promise<PageResult> {
+export async function resumePage(tool: Tool, paused: PausedPage, binding?: BrowserBinding): Promise<PageResult> {
   const request = { ...paused.request, identity: { ...paused.identity } };
   const documentId = pausedDocuments.get(paused.request);
   if (!documentId) return { status: "stopped", reason: "uncertain_outcome", evidence: [] };
   pausedDocuments.set(request, documentId);
-  return readPage(tool, request);
+  return readPage(tool, request, binding);
 }
