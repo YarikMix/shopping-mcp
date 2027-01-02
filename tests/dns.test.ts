@@ -190,6 +190,26 @@ for (const scenario of ["exact", "wrong_model", "wide"] as const) test(`точн
   }
 });
 
+for (const scenario of ["exact", "flavor", "variant", "wide", "wrong_arrival"] as const) test(`описательный DNS-переход проверяет свойства, а не порядок слов: ${scenario}`, async () => {
+  const { searchDns } = await adapter();
+  const arrivedUrl = `${origin}/product/${id}/syrup-barline-vanilla-375-ml/`;
+  const title = scenario === "flavor" ? "Barline Syrup Vanilla Cinnamon 375 ml" : "Barline Syrup Vanilla 375 ml";
+  const doc = documentOf([n("div", { "data-product-card": guid }, "", [
+    n("h1", { class: "product-card-top__title" }, title),
+    n("div", { class: "product-card-top__code" }, "Код товара: 1234567"),
+    ...(scenario === "variant" ? [n("div", { class: "product-characteristics__spec" }, "", [n("span", { class: "product-characteristics__spec-title" }, "Вариант"), n("span", { class: "product-characteristics__spec-value" }, "1 l")])] : []),
+  ])]);
+  const q: Query = { text: scenario === "wide" ? "syrup Vanilla" : "syrup Barline Vanilla 375 ml", city: "Москва", requirements: [{ field: "flavor", value: "Vanilla" }, { field: "volume", value: "375 ml" }], selection: { kind: "product", models: ["Barline Vanilla"] }, alternatives: { kind: "descriptive", brand: "Barline", category: "syrup", exactText: "syrup Barline Vanilla 375 ml", widerText: "syrup Vanilla", pack: { field: "volume", value: 375, unit: "ml" }, allowPack: true, allowBrand: true } };
+  const { io, requests } = ioFor(doc, { arrivedUrl });
+  const result = await searchDns(q, 1, { ...io, async readPage(request) {
+    const read = await io.readPage(request);
+    return read.status === "ok" ? { ...read, url: scenario === "wrong_arrival" ? `${origin}/product/aaaaaaaaaaaaaaaa/` : arrivedUrl } : read;
+  } });
+  expect(requests[0]?.exactModel).toBe(scenario === "wide" ? undefined : "syrup Barline Vanilla 375 ml");
+  expect(result.status).toBe(scenario === "exact" ? "candidates" : "unrecognized");
+  if (scenario === "exact") expect(result.openedCard).toMatchObject({ title, sku: "1234567", url: arrivedUrl });
+  else expect(result.openedCard).toBeUndefined();
+});
 test("реальная пустая DNS выдача исключает 24 основные посторонние плитки", async () => {
   const { searchDns } = await adapter();
   const doc = liveDocument([n("h1", { class: "title" }, "По вашему запросу ничего не найдено"), listing(Array.from({ length: 24 }, () => tile()))]);

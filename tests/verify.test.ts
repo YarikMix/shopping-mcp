@@ -479,6 +479,38 @@ test("доказательства чужой карточки или без в�
   }
 });
 
+test("обогащённый выбранный объём не может противоречить точному заголовку", () => {
+  const listing = syrupCard({ title: "Barline Сироп Ваниль 375 мл", variant: null, manufacturer: null });
+  const card = { ...listing, variant: "1 л", evidence: [{ field: "variant", value: "1 л", url: listing.url, checkedAt: listing.checkedAt }] };
+  const result = verifyProduct(syrup, listing, card, null);
+  expect(result.status).toBe("rejected");
+  expect(result.alternative).toBeUndefined();
+  expect(result.quantity).toBeUndefined();
+  expect(verifyProduct(syrup, listing, { ...card, variant: "0,375 л", evidence: [] }, null).status).toBe("confirmed");
+});
+test("карточка с отдельным брендом и изготовителем сохраняет точный товар и фасовку", () => {
+  for (const [title, variant] of [["Barline Сироп Ваниль 375 мл", "375 мл"], ["Barline Сироп Ваниль 1 л", "1 л"]]) {
+    const card = syrupCard({ title, variant, manufacturer: "ООО Фабрика", evidence: technicalEvidence([["Бренд", "Barline"]]) });
+    expect(verifyProduct(syrup, card, card, null).status).toBe("confirmed");
+    const conflict = { ...card, evidence: technicalEvidence([["Бренд", "Rioba"]]) };
+    expect(verifyProduct(syrup, conflict, conflict, null).status).toBe("rejected");
+  }
+});
+test("не подтверждает составной вкус вне словаря", () => {
+  const card = syrupCard({ title: "Barline Сироп Ваниль Корица 1 л" });
+  const result = verifyProduct(syrup, card, card, null);
+  expect(result.status).not.toBe("confirmed");
+  expect(result.alternative).toBeUndefined();
+});
+test("обогащает Ozon замену только её собственными техническими доказательствами", () => {
+  const q: Query = { ...query, text: "кабель Acme AX100", selection: { kind: "product", models: ["Acme AX100"] }, alternatives: { kind: "coded", brand: "Acme", category: "кабель", exactText: "кабель Acme AX100", widerText: "кабель Example BX200", replacementModel: "Example BX200", allowPack: false, allowBrand: true } };
+  const listing = offer({ title: "Кабель Example BX200", model: null, manufacturer: null, article: null, variant: null, variantDetails: undefined });
+  const card = { ...listing, manufacturer: "Example", model: "BX200", article: "BX200", variantDetails: offer().variantDetails };
+  const own = proof({ manufacturer: "Example", model: "BX200", article: "BX200" });
+  expect(verifyProduct(q, listing, card, own)).toMatchObject({ status: "confirmed", alternative: { kind: "brand" } });
+  expect(verifyProduct(q, listing, listing, own).status).not.toBe("confirmed");
+  expect(verifyProduct(q, listing, card, proof()).status).toBe("rejected");
+});
 test("техническая замена проверяет свой код, сертификат и разъёмы", () => {
   const technical: Query = { ...query, text: "Acme C20 кабель", selection: { kind: "product", models: ["Acme C20"] }, alternatives: { brand: "Acme", category: "кабель", exactText: "Acme C20 кабель", widerText: "кабель", kind: "coded", allowPack: false, allowBrand: true, replacementModel: "Other D20" } };
   const card = offer({ manufacturer: "Other", model: "D20", article: "D20", title: "Other D20 кабель" });

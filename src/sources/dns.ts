@@ -1,5 +1,5 @@
 import { readAddress } from "../http.ts";
-import { checkSelection } from "../selection.ts";
+import { checkSelection, classifyProduct } from "../selection.ts";
 import type { CardResult, DnsDetails, Evidence, Listing, Offer, OfferRef, Query, ShoppingIO } from "../types.ts";
 
 // Общая статическая проверка встраивается без данных страницы или пользователя
@@ -402,7 +402,10 @@ export async function searchDns(query: Query, page: number, io: ShoppingIO): Pro
     if (!object(fields)) return { ...base, reasons: ["layout_unknown"] };
     if (fields.status === "ok") {
       const offer = offerFrom(fields.offer, checkedAt);
-      if (!exactModel || !offer?.sku || fields.productId !== offer.productId || !identityMatches(fields, offer, { source: "dns", url: offer.url, city: query.city }) || checkSelection({ kind: query.selection!.kind, models: [exactModel] }, offer) !== "match") return { ...base, reasons: ["identity_mismatch"] };
+      if (!exactModel || !offer?.sku || fields.productId !== offer.productId || !identityMatches(fields, offer, { source: "dns", url: offer.url, city: query.city })) return { ...base, reasons: ["identity_mismatch"] };
+      const descriptive = query.alternatives?.kind === "descriptive";
+      const matches = descriptive ? classifyProduct(query, offer).kind === "exact" : checkSelection({ kind: query.selection!.kind, models: [exactModel] }, offer) === "match";
+      if (!matches) return { ...base, reasons: ["identity_mismatch"] };
       if (offer.city !== query.city) return { ...base, status: "manual_check", reasons: ["city_mismatch"] };
       openedCard = offer;
       return { ...base, status: "candidates", offers: [offer] };

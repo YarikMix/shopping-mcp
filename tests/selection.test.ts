@@ -59,7 +59,7 @@ test("строго проверяет политику и исходную фа�
   expect(validAlternatives({ ...syrup, requirements: [{ field: "Объем, мл", value: "500" }] })).toBe(false);
 });
 test("не ослабляет неизменяемые признаки или публичность поисковых строк", () => {
-  for (const widerText of ["сироп Карамель", "сироп Ваниль site：example.org", "сироп Ваниль example.org", "сироп Ваниль OR Карамель"])
+  for (const widerText of ["сироп Карамель", "сироп Ваниль site：example.org", "сироп Ваниль example.org", "сироп Ваниль OR Карамель", "сироп Ваниль -Barline"])
     expect(validAlternatives({ ...syrup, alternatives: { ...syrup.alternatives!, widerText } })).toBe(false);
 });
 test("структурированное поле не скрывает составной вкус и несколько бутылок", () => {
@@ -89,6 +89,42 @@ test("извлекает однозначные признаки из струк
   expect(classifyProduct(syrup, card).kind).toBe("exact");
 });
 const coded: Query = { text: "кабель Acme AX100", city: "Москва", selection: { kind: "product", models: ["Acme AX100"] }, requirements: [{ field: "Функция", value: "передача данных" }], variantRequirements: { lengthMm: { min: 200, max: 250 }, speedGbps: 40, usb4: true, connectors: ["usb_c_male", "usb_c_male"], certification: "usb_if" }, alternatives: { kind: "coded", brand: "Acme", category: "кабель", exactText: "кабель Acme AX100", widerText: "кабель Example BX200", allowPack: false, allowBrand: true, replacementModel: "Example BX200" } };
+test("название исследованной технической замены допускает чтение карточки, но не подтверждение", () => {
+  const listing = offer("replacement", "Кабель Example BX200");
+  expect(classifyProduct(coded, listing).kind).toBe("unknown");
+  expect(groupCandidates(coded, [listing]).brand).toEqual([listing]);
+  for (const patch of [{ title: "Кабель Example BX201" }, { manufacturer: "Wrong" }, { model: "BX201" }, { variantDetails: { lengthMm: 500, speedGbps: 40, usb4: true, connectors: ["usb_c_male", "usb_c_male"] as ["usb_c_male", "usb_c_male"], evidence: [] } }]) {
+    const conflict = { ...listing, ...patch };
+    expect(groupCandidates(coded, [conflict]).brand).toEqual([]);
+  }
+  expect(groupCandidates(coded, [offer("unrelated", "Кабель Example")]).brand).toEqual([]);
+  expect(validAlternatives({ ...coded, alternatives: { ...coded.alternatives!, widerText: "кабель Example BX-200" } })).toBe(true);
+});
+test("структурированный бренд описательного товара не равен изготовителю", () => {
+  const card = offer("brand", "Barline Сироп Ваниль 1 л", { manufacturer: "ООО Фабрика" });
+  const field = (name: string, value: string) => ({ field: name, value, url: card.url, checkedAt: card.checkedAt });
+  expect(classifyProduct(syrup, { ...card, evidence: [field("Бренд", "Barline")] }).kind).toBe("pack");
+  expect(classifyProduct(syrup, { ...card, title: "Barline Сироп Ваниль 375 мл", evidence: [field("brand", "Barline")] }).kind).toBe("exact");
+  for (const evidence of [[field("Бренд", "Rioba")], [field("Бренд", "Barline"), field("brand", "Rioba")], [field("Бренд", "Barline"), field("manufacturer", "Другая фабрика")]])
+    expect(classifyProduct(syrup, { ...card, evidence }).kind).toBe("excluded");
+});
+test("дополнительные слова неизвестного вкуса требуют структурированного подтверждения", () => {
+  for (const flavor of ["Корица", "Кардамон", "Мускат"]) {
+    const card = offer("flavor", `Barline Сироп Ваниль ${flavor} 1 л`);
+    expect(["unknown", "excluded"]).toContain(classifyProduct(syrup, card).kind);
+    expect(groupCandidates(syrup, [card]).pack).toEqual([]);
+    expect(classifyProduct(syrup, { ...card, evidence: [{ field: "Вкус", value: `Ваниль ${flavor}`, url: card.url, checkedAt: card.checkedAt }] }).kind).toBe("excluded");
+  }
+  const card = offer("proven", "Barline Сироп Ваниль премиальный 1 л");
+  expect(classifyProduct(syrup, { ...card, evidence: [{ field: "Вкус", value: "Ваниль", url: card.url, checkedAt: card.checkedAt }] }).kind).toBe("pack");
+  expect(classifyProduct(syrup, offer("purpose", "Barline Сироп Ваниль (Vanilla) 1л для кофе и коктейлей")).kind).toBe("pack");
+});
+test("количество выбранного варианта согласуется с названием и характеристиками", () => {
+  const card = offer("variant", "Barline Сироп Ваниль 375 мл");
+  for (const patch of [{ variant: "1 л" }, { evidence: [{ field: "variant", value: "1 л", url: card.url, checkedAt: card.checkedAt }] }, { variantDetails: { lengthMm: null, speedGbps: null, usb4: null, connectors: null, evidence: [{ field: "Вариант", value: "1 л", url: card.url, checkedAt: card.checkedAt }] } }])
+    expect(classifyProduct(syrup, { ...card, ...patch }).kind).toBe("excluded");
+  expect(classifyProduct(syrup, { ...card, variant: "0,375 л" }).kind).toBe("exact");
+});
 test("код требует конкретную замену другой марки и проверенные технические свойства", () => {
   expect(validAlternatives(coded)).toBe(true);
   expect(validAlternatives({ ...coded, alternatives: { ...coded.alternatives!, replacementModel: "Acme AX101" } })).toBe(false);

@@ -26,7 +26,7 @@ test("согласованное описание допускает штатн�
 });
 test("неверное описание не инициирует чтений", async () => {
   const b = boundary();
-  for (const patch of [{ widerText: "https://example.org/" }, { allowBrand: false, allowPack: false }, { pack: { field: "Объем, мл", value: 0, unit: "ml" } }, { brand: " " }, { extra: true }])
+  for (const patch of [{ widerText: "https://example.org/" }, { widerText: "сироп Ваниль -Barline" }, { allowBrand: false, allowPack: false }, { pack: { field: "Объем, мл", value: 0, unit: "ml" } }, { brand: " " }, { extra: true }])
     expect((await runShopping(b.tool, { ...syrup, alternatives: { ...syrup.alternatives!, ...patch } } as Query)).state).toBe("stopped");
   expect(b.events).toEqual([]);
 });
@@ -1046,6 +1046,15 @@ async function runSyrup(first: string[], second: string[], options: { next?: boo
 const packSyrup = "Barline Сироп Ваниль (Vanilla) 1л";
 const exactSyrup = "Barline Сироп Ваниль 375 мл";
 const brandSyrup = "Rioba Сироп Ваниль 375 мл";
+test("Ozon открывает исследованную замену из названия и проверяет её собственный сертификат", async () => {
+  const q: Query = { text: "кабель Example BX200", city: "Москва", sources: ["ozon"], selection: { kind: "product", models: ["Example BX200"] }, requirements: [], variantRequirements: direct.variantRequirements, alternatives: { kind: "coded", brand: "Example", category: "кабель", exactText: "кабель Example BX200", widerText: "кабель Acme C20", replacementModel: "Acme C20", allowPack: false, allowBrand: true } };
+  const b = boundary({ skuFromUrl: true, cards: { "123": { title: "Кабель Acme C20" } } });
+  const result = await withPublic(() => runShopping(b.tool, q), 0, false, { search: text => ({ items: text === q.text ? [] : [{ sku: "123", seller: "s", title: "Кабель Acme C20" }] }) });
+  expect(result.state).toBe("complete");
+  expect(openedSkus(b.events)).toEqual(["123"]);
+  expect(result.comparison.available).toEqual([]);
+  expect(result.comparison.alternatives?.[0]).toMatchObject({ status: "confirmed", offer: { model: "C20", manufacturer: "Acme" }, alternative: { kind: "brand" }, proof: { model: "C20", manufacturer: "Acme", status: "confirmed" } });
+});
 test("пустая выдача без пагинации допускает расширение", async () => {
   const { result, searches, events } = await runSyrup([], [packSyrup, brandSyrup, "Barline Сироп Карамель 375 мл"]);
   expect(searches).toEqual([["сироп Barline Ваниль 375 мл", 1], ["сироп Ваниль", 1]]);

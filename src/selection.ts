@@ -264,7 +264,7 @@ function sameQuantity(a: Quantity, b: Quantity): boolean {
 function terms(value: unknown): value is string {
   if (typeof value !== "string" || value.length > 200) return false;
   const plain = value.normalize("NFKC");
-  return /[\p{L}\p{N}]/u.test(plain) && !/[\p{Cc}\p{Cf}:/<>"`{}\\=|+*;!?&]/u.test(plain) && !/(?:\b(?:or|and|not)\b|[\p{L}\p{N}]\.[\p{L}])/iu.test(plain);
+  return /[\p{L}\p{N}]/u.test(plain) && !/[\p{Cc}\p{Cf}:/<>"`{}\\=|+*;!?&]/u.test(plain) && !/(?:\b(?:or|and|not)\b|[\p{L}\p{N}]\.[\p{L}]|(?:^|\s)[-‐‑–—](?=[\p{L}\p{N}]))/iu.test(plain);
 }
 function phrase(text: string, value: string): boolean {
   const escaped = normalized(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -407,22 +407,44 @@ export function classifyProduct(query: Query, offer: Offer): ProductMatch {
   const category = property("category", policy.category);
   if (category === "mismatch") return result("excluded");
   if (category === "unknown") complete = false;
-  const makers = allEvidence.filter(item => ["manufacturer", "производитель", "бренд", "brand"].includes(normalized(item.field))).map(item => item.value);
-  if (offer.manufacturer) makers.push(offer.manufacturer);
+  const manufacturers = allEvidence.filter(item => ["manufacturer", "производитель"].includes(normalized(item.field))).map(item => item.value);
+  if (offer.manufacturer) manufacturers.push(offer.manufacturer);
+  if (manufacturers.some(value => normalized(value) !== normalized(manufacturers[0]))) return result("excluded");
+  const brands = allEvidence.filter(item => ["бренд", "brand"].includes(normalized(item.field))).map(item => item.value);
+  // У описательного товара доказанный бренд и изготовитель имеют разные роли
+  const makers = policy.kind === "descriptive" && brands.length ? brands : [...manufacturers, ...brands];
   // Один токен перед категорией может задавать марку, многословный префикс может включать вкус или линию
   const beforeCategory = title.split(normalized(policy.category))[0].trim();
   if (/^[a-z][a-z\d-]*$/u.test(beforeCategory) && phrase(title, policy.category)) makers.push(beforeCategory);
   if (phrase(title, policy.brand)) makers.push(policy.brand);
+  if (policy.kind === "coded" && policy.allowBrand && policy.replacementModel && checkSelection({ kind: "product", models: [policy.replacementModel] }, offer) === "match") {
+    const replacementBrand = normalized(policy.replacementModel).split(/\s+(?=\S*\d)/u)[0];
+    makers.push(replacementBrand);
+  }
   const maker = makers[0];
   if (maker && makers.some(value => normalized(value) !== normalized(maker))) return result("excluded");
   const sameBrand = maker !== undefined && normalized(maker) === normalized(policy.brand);
   if (!maker) complete = false;
-  else { add("manufacturer", maker); positive = true; }
+  else { add("brand", maker); positive = true; }
   const model = query.selection!.models[0];
   if (policy.kind === "descriptive") {
     if (hasProductCode(title) || (offer.model && hasProductCode(offer.model))) return result("excluded");
     const immutable = normalized(model).replace(normalized(policy.brand), "").trim();
     if (offer.model && ![normalized(model), immutable].includes(normalized(offer.model))) return result("excluded");
+    // Одно совпавшее слово не доказывает полный вкус или линию при лишних признаках
+    const structuredImmutable = normalized(offer.model ?? "") === immutable || query.requirements.some(requirement =>
+      normalized(requirement.value) === immutable && allEvidence.some(item => normalized(item.field) === normalized(requirement.field) && normalized(item.value) === immutable));
+    if (immutable && !structuredImmutable) {
+      let remainder = title;
+      const aliases = flavors.find(words => words.includes(immutable)) ?? [immutable];
+      for (const value of [maker, policy.category, ...aliases]) {
+        if (!value) continue;
+        const escaped = normalized(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        remainder = remainder.replace(new RegExp(`(^|[^\\p{L}\\p{N}-])${escaped}(?=$|[^\\p{L}\\p{N}-])`, "gu"), "$1 ");
+      }
+      remainder = remainder.replace(/\d+(?:[.,]\d+)?\s*(?:мл|ml|кг|kg|г|g|л|l|%)(?=$|[^\p{L}\p{N}])/gu, " ");
+      if (/[\p{L}\p{N}]/u.test(remainder)) complete = false;
+    }
     if (immutable && !phrase(title, immutable) && normalized(offer.model ?? "") !== immutable) {
       const proven = query.requirements.some(requirement => {
         if (normalized(requirement.value) !== immutable) return false;
@@ -443,7 +465,12 @@ export function classifyProduct(query: Query, offer: Offer): ProductMatch {
     else add("model", selected);
   }
   const quantities = quantitiesInTitle(title);
+  if (offer.variant) quantities.push(...quantitiesInTitle(offer.variant));
   for (const item of allEvidence) {
+    if (["variant", "вариант"].includes(normalized(item.field))) {
+      quantities.push(...quantitiesInTitle(item.value));
+      continue;
+    }
     if (!packDimension(item.field)) continue;
     const quantity = parseQuantity(item.value, item.field);
     if (!quantity) return result("unknown");
@@ -492,7 +519,8 @@ export function groupCandidates(query: Query, offers: readonly Offer[]): { exact
     if (match.kind === "exact") exact.push(offer);
     else if (match.kind === "pack") pack.push(offer);
     else if (match.kind === "brand") brand.push(offer);
-    else if (match.kind === "unknown" && match.evidence.some(item => item.field === "manufacturer" && normalized(item.value) === normalized(query.alternatives?.brand ?? ""))) partial.push(offer);
+    else if (match.kind === "unknown" && query.alternatives?.kind === "coded" && query.alternatives.allowBrand && match.evidence.some(item => item.field === "model" && item.value === query.alternatives!.replacementModel)) brand.push(offer);
+    else if (match.kind === "unknown" && match.evidence.some(item => item.field === "brand" && normalized(item.value) === normalized(query.alternatives?.brand ?? ""))) partial.push(offer);
     else excluded++;
   }
   exact.push(...partial);
