@@ -149,13 +149,17 @@ const extractor = String.raw`function () {
     const categoryParamCount = params.has("__rr") ? 6 : 4;
     const canonicalSearch = current.pathname === "/search/" && params.size === (params.has("__rr") ? 3 : 2) && (!params.has("__rr") || params.get("__rr") === "1") && params.get("from_global") === "true" && params.has("text");
     const canonicalCategory = /^\/category\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/$/.test(current.pathname) && servicePair && params.size === categoryParamCount && params.has("text") && Object.entries(categoryFlags).every(([key, value]) => params.get(key) === value);
-    const firstPage = params.get("page") === "1" || canonicalSearch || canonicalCategory;
+    const predictedCategory = /^\/category\/[A-Za-z0-9_-]+\/$/.test(current.pathname) && params.size === 3 && params.has("text") && params.get("category_was_predicted") === "true" && params.get("deny_category_prediction") === "true";
+    const firstPage = params.get("page") === "1" || canonicalSearch || canonicalCategory || predictedCategory;
+    let nextPage = null;
+    if (firstPage) nextPage = "2";
+    else if (params.get("page") === "2") nextPage = "3";
     for (const [key, data] of widgets) {
       if (key.startsWith("megaPaginator-") && typeof data.nextPage === "string") {
         try {
           const next = new URL(data.nextPage, origin);
           const keys = [...next.searchParams.keys()];
-          hasNextPage = hasNextPage || (firstPage && next.origin === origin && !next.username && !next.password && !next.hash && next.pathname === "/search/" && keys.length === 2 && keys.includes("text") && keys.includes("page") && next.searchParams.get("text") === current.searchParams.get("text") && next.searchParams.get("page") === "2");
+          hasNextPage = hasNextPage || (nextPage !== null && next.origin === origin && !next.username && !next.password && !next.hash && next.pathname === "/search/" && keys.length === 2 && keys.includes("text") && keys.includes("page") && next.searchParams.get("text") === current.searchParams.get("text") && next.searchParams.get("page") === nextPage);
         } catch {}
       }
       if (!key.startsWith("tileGridDesktop-") || !Array.isArray(data.items)) continue;
@@ -346,7 +350,7 @@ function listing(fields: unknown, page: number, checkedAt: string): Listing {
   let status: Listing["status"] = "unrecognized";
   if (object(fields) && fields.status === "recognized") status = offers.length ? "candidates" : "empty";
   if (object(fields) && fields.status === "blocked") return { source: "ozon", status: "blocked", offers: [], page, hasNextPage: false, checkedAt, reasons: ["challenge"], evidence: [] };
-  return { source: "ozon", status, offers, page, hasNextPage: page === 1 && object(fields) && fields.hasNextPage === true, checkedAt, reasons: status === "unrecognized" ? ["unknown_composer"] : [], evidence: [] };
+  return { source: "ozon", status, offers, page, hasNextPage: object(fields) && fields.hasNextPage === true, checkedAt, reasons: status === "unrecognized" ? ["unknown_composer"] : [], evidence: [] };
 }
 
 // Исполняется только доверенная константа, JSON передаётся как значение через document

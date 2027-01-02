@@ -212,6 +212,57 @@ test("SSR сохраняет cart price, ссылку и штатную паги
   expect(result.offers[0]?.inStock).toBe(true);
   expect(result.hasNextPage).toBe(true);
 });
+test("runtime не тратит пять карточек на известный неверный variant", async () => {
+  const productShowPlace: Record<string, unknown> = {};
+  const productSnippet: Record<string, unknown> = {};
+  const offer: Record<string, unknown> = {};
+  for (let index = 0; index < 6; index++) {
+    const id = index === 5 ? "offer1" : `white${index}`;
+    const link = url.replace("offer1", id);
+    productShowPlace[id] = { productId: "123", productSnippetId: `prime-${id}`, urls: { direct: link } };
+    productSnippet[`prime-${id}`] = { productPayload: { title: { value: "Acme C20" } }, baobabPayload: { wareId: id, shopId: "shop1", marketSku: "sku1" } };
+    offer[id] = { skuId: "sku1", supplierId: "shop1", variant: index === 5 ? "чёрный" : "белый" };
+  }
+  const listing = patch({ productShowPlace, productSnippet, offer });
+  const body = patch({
+    allPrices: { a: { baobab: { productId: "123", skuId: "sku1", wareId: "offer1", supplierId: "shop1" } } },
+    titleV2: { t: { title: "Acme C20", variant: "чёрный" } },
+    shopInfo: { s: { shopId: "shop1" } },
+    offer: { offer1: { productId: "123", skuId: "sku1", wareId: "offer1", supplierId: "shop1", delivery: { inStock: true } } },
+    price: { p: { oldPrices: [{ type: "regular", price: { value: 2300 } }] } },
+  });
+  const cardTools = new Map<string, Tool>();
+  for (let index = 0; index < 6; index++) {
+    const id = index === 5 ? "offer1" : `white${index}`;
+    const link = url.replace("offer1", id);
+    const content = body.replaceAll("offer1", id).replaceAll("чёрный", index === 5 ? "чёрный" : "белый");
+    browserIO(content, link, { view: { city: "Москва", fee: "0 ₽", offerUrl: link }, capture: value => { cardTools.set(link, value); } });
+  }
+  let active = cardTools.get(url)!;
+  const opened: string[] = [];
+  const tool: Tool = Object.fromEntries(Object.keys(active).map(name => [name, async (args: Record<string, unknown>) => {
+    if (name === "mcp__chrome_devtools_new_page") {
+      opened.push(String(args.url));
+      active = cardTools.get(String(args.url))!;
+    }
+    return active[name]!(args);
+  }]));
+  const saved = globalThis.fetch;
+  const reads: string[] = [];
+  globalThis.fetch = (async input => { reads.push(String(input)); return new Response(listing); }) as typeof fetch;
+  try {
+    const result = await runShopping(tool, { text: "Acme C20", city: "Москва", sources: ["yandex_market"], requirements: [{ field: "variant", value: "чёрный" }], selection: { kind: "product", models: ["Acme C20"] } });
+    expect(result.coverage[0]).toMatchObject({ candidates: 6, checkedCards: 1, limited: false });
+    expect(result.comparison.available.map(item => item.offer.offerId)).toEqual(["offer1"]);
+    expect(opened).toEqual([url]);
+    expect(reads).toHaveLength(1);
+  } finally { globalThis.fetch = saved; }
+});
+test("Market сохраняет наблюдаемое продолжение на второй странице", async () => {
+  const body = patch({ productShowPlace: { p: { productId: "123", productSnippetId: "prime-offer1", urls: { direct: url } } }, productSnippet: { "prime-offer1": { productPayload: { title: { value: "Кабель" } }, baobabPayload: { wareId: "offer1", shopId: "shop1", marketSku: "sku1" } } }, visibleSearchResult: { r: { hasNextPage: true } } });
+  expect((await searchMarket(query, 2, http(body))).hasNextPage).toBe(true);
+  expect((await searchMarket(query, 3, { ...http(body), async readPublic() { throw new Error("Третья страница запрещена до транспорта"); } })).status).toBe("blocked");
+});
 test("повреждённые JSON-узлы не скрывают соседнее корректное предложение", async () => {
   const body = '<noframes data-apiary="patch">null</noframes><div data-zone-name="productSnippet" data-zone-data="null"></div>' + zone();
   const result = await searchMarket(query, 1, http(body));

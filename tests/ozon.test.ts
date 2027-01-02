@@ -323,6 +323,15 @@ describe("Ozon", () => {
     expect((await searchOzon(query, 1, f.io)).hasNextPage).toBe(true);
     expect((await searchOzon(query, 2, f.io)).hasNextPage).toBe(false);
   });
+  test("вторая страница сообщает о третьей без разрешения её чтения", async () => {
+    const f = fixture(search([tile()], "/search/?text=Кабель+USB4&page=3"));
+    const result = await searchOzon(query, 2, f.io);
+    expect(result.hasNextPage).toBe(true);
+    expect(f.calls.http).toHaveLength(1);
+    expect(f.calls.page).toEqual([]);
+    expect((await searchOzon(query, 3, f.io)).status).toBe("unrecognized");
+    expect(f.calls.http).toHaveLength(1);
+  });
   test("empty: пустой основной grid исключает рекомендации", async () => {
     const f = fixture({ widgetStates: { ...search([]).widgetStates, "recommendations-1": JSON.stringify({ items: [tile()] }) } });
     const result = await searchOzon(query, 1, f.io);
@@ -533,6 +542,7 @@ describe("Ozon", () => {
     expect(JSON.stringify(result)).not.toContain("abt_att");
   });
   for (const landing of [
+    "https://www.ozon.ru/category/cables-123/?category_was_predicted=true&deny_category_prediction=true&text=cable",
     "https://www.ozon.ru/search/?from_global=true&text=cable",
     "https://www.ozon.ru/search/?__rr=1&from_global=true&text=cable",
     "https://www.ozon.ru/search/?text=cable&from_global=true&__rr=1",

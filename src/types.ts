@@ -18,7 +18,8 @@ export type VariantDetails = {
   usb4: boolean | null;
   evidence: Evidence[];
 };
-export type Query = ({ text: string; url?: never } | { url: string; text?: string }) & {
+export type Selection = { kind: "product" | "accessory"; models: string[] };
+export type Query = ({ text: string; url?: never; selection?: Selection } | { url: string; text?: string; selection?: never }) & {
   city: string;
   sources?: Source[];
   requirements: Requirement[];
@@ -84,7 +85,7 @@ export type ReadFailure = {
   reason: string;
 };
 export type PageResult<T extends PageData = PageData> =
-  | { status: "ok"; data: T; identity: PageIdentity; checkedAt: string }
+  | { status: "ok"; data: T; identity: PageIdentity; checkedAt: string; url?: string }
   | { status: "paused"; paused: PausedPage }
   | { status: "stopped"; reason: StopReason; evidence: Evidence[] }
   | ReadFailure;
@@ -107,6 +108,8 @@ export interface Listing {
   evidence: Evidence[];
   paused?: PausedPage;
   stopped?: { reason: StopReason; evidence: Evidence[] };
+  // Только адаптер после сверки с адресом транспорта, не признак из страницы
+  openedCard?: Offer;
 }
 export type CardResult = {
   status: "ok";
@@ -162,6 +165,8 @@ export type PageRead<T extends PageData = PageData> = PageOperation & {
   extractor: string;
   decode: (fields: unknown) => T;
   identity?: PageIdentity;
+  // Обозначение конкретного точного запроса, не всего списка финалистов
+  exactModel?: string;
 };
 export type Tool = Record<string, (args: Record<string, unknown>) => Promise<unknown>>;
 export interface ShoppingIO {

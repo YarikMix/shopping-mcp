@@ -1,6 +1,7 @@
 import { readPage, resumePage } from "./browser.ts";
 import { readAddress, readPublic } from "./http.ts";
 import { compare } from "./compare.ts";
+import { validSelection, selectCandidates } from "./selection.ts";
 import { verify, withVariantDetails } from "./verify.ts";
 import { lookupCertification } from "./registry.ts";
 import { searchDns, readDnsCard, readDnsDetails } from "./sources/dns.ts";
@@ -16,8 +17,9 @@ function keys(value: unknown, allowed: string[]): value is Record<string, unknow
 const text = (value: unknown, maximum: number) => typeof value === "string" && value.trim().length > 0 && value.length <= maximum && !/[\x00-\x1f\x7f]/.test(value);
 const nonnegative = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 function validQuery(query: unknown): query is Query {
-  if (!keys(query, ["text", "url", "city", "sources", "requirements", "variantRequirements", "dnsDetails"])) return false;
+  if (!keys(query, ["text", "url", "city", "sources", "requirements", "variantRequirements", "dnsDetails", "selection"])) return false;
   if (Object.hasOwn(query, "text") === Object.hasOwn(query, "url")) return false;
+  if (Object.hasOwn(query, "selection") && (Object.hasOwn(query, "url") || !validSelection(query.selection))) return false;
   if (typeof query.city !== "string" || query.city.length > 80 || /[\x00-\x1f\x7f]/.test(query.city)) return false;
   if (!Array.isArray(query.requirements) || query.requirements.length > 100 || !query.requirements.every(item => keys(item, ["field", "value"]) && text(item.field, 200) && text(item.value, 2000))) return false;
   if (query.sources !== undefined && (!Array.isArray(query.sources) || !query.sources.length || query.sources.length > 3 || !query.sources.every(source => sources.includes(source)))) return false;
@@ -89,12 +91,13 @@ function reference(offer: Offer, city: string): OfferRef {
 function completeIdentity(offer: Offer): boolean {
   return !!(offer.productId && offer.sku && (offer.source === "dns" || offer.sellerId));
 }
+const offerKey = (offer: Offer) => JSON.stringify([offer.url, offer.sku, offer.sellerId, offer.offerId, offer.variant]);
 async function collect(session: Session, io: ShoppingIO, query: Query) {
   let hasReadableCard = false;
-  async function check(source: Source, ref: OfferRef, listing?: Offer): Promise<boolean> {
+  async function check(source: Source, ref: OfferRef, listing?: Offer, opened?: Offer): Promise<boolean> {
     const coverage = session.result.coverage.find(item => item.source === source)!;
-    coverage.checkedCards++;
-    const card = await adapters[source].card(ref, io);
+    if (!opened) coverage.checkedCards++;
+    const card = opened ? { status: "ok" as const, offer: opened } : await adapters[source].card(ref, io);
     coverage.checkedAt = new Date().toISOString();
     if (card.status === "stopped") { stop(session, card); return false; }
     if (card.status !== "ok") {
@@ -144,10 +147,19 @@ async function collect(session: Session, io: ShoppingIO, query: Query) {
       continue;
     }
     const seen = new Set<string>();
+    const openedCards = new Map<string, Offer>();
+    const candidates: Offer[] = [];
+    const models = query.selection?.models;
+    const twoModels = models?.length === 2;
+    let collectionFailed = false;
+    let duplicates = 0;
     for (let page = 1; page <= 2; page++) {
       coverage.pages++;
-      const listing = await adapters[source].search(query, page, io);
-      if (coverage.checkedCards === 0 || (listing.status !== "candidates" && listing.status !== "empty")) coverage.status = listing.status;
+      let searchQuery = query;
+      if (models?.length) searchQuery = { ...query, text: models[twoModels ? page - 1 : 0] };
+      const listing = await adapters[source].search(searchQuery, twoModels ? 1 : page, io);
+      if (query.selection && coverage.candidates > 0 && listing.status === "empty") coverage.status = "candidates";
+      else if (coverage.checkedCards === 0 || (listing.status !== "candidates" && listing.status !== "empty")) coverage.status = listing.status;
       coverage.checkedAt = listing.checkedAt;
       coverage.reasons.push(...listing.reasons);
       if (listing.stopped) { stop(session, { status: "stopped", ...listing.stopped }); return; }
@@ -156,18 +168,60 @@ async function collect(session: Session, io: ShoppingIO, query: Query) {
         coverage.reasons.push("Нужна ручная проверка источника, автоматическое продолжение остановлено");
         return;
       }
-      if (listing.status !== "candidates") break;
-      if (page === 2) coverage.limited = true;
+      if (listing.status !== "candidates" && listing.status !== "empty") {
+        collectionFailed = true;
+        if (query.selection && candidates.length) {
+          coverage.limited = true;
+          coverage.reasons.push("Собранные предложения не проверены из-за сбоя следующей выдачи");
+        }
+        break;
+      }
+      if (listing.status === "empty" && !twoModels) break;
+      if (!query.selection && page === 2) coverage.limited = true;
+      if (query.selection && listing.hasNextPage && (twoModels || page === 2)) {
+        coverage.limited = true;
+        coverage.reasons.push("Следующая страница выдачи не проверена из-за общего лимита страниц");
+      }
       coverage.candidates += listing.offers.length;
       for (const candidate of listing.offers) {
-        const key = JSON.stringify([candidate.url, candidate.sku, candidate.sellerId, candidate.offerId, candidate.variant]);
-        if (seen.has(key)) continue;
-        if (coverage.checkedCards === 5) { coverage.limited = true; break; }
+        const key = offerKey(candidate);
+        if (seen.has(key)) { duplicates++; continue; }
+        if (!query.selection && coverage.checkedCards === 5) { coverage.limited = true; break; }
         seen.add(key);
-        if (!await check(source, reference(candidate, query.city), candidate)) return;
+        if (query.selection) {
+          candidates.push(query.variantRequirements ? withVariantDetails(candidate) : candidate);
+          if (candidate === listing.openedCard) {
+            openedCards.set(key, candidate);
+            coverage.checkedCards++;
+          }
+        } else if (!await check(source, reference(candidate, query.city), candidate)) return;
       }
-      if (coverage.checkedCards === 5 && listing.hasNextPage) coverage.limited = true;
-      if (coverage.checkedCards === 5 || !listing.hasNextPage) break;
+      if (query.selection) {
+        if (!twoModels && !listing.hasNextPage) break;
+      } else {
+        if (coverage.checkedCards === 5 && listing.hasNextPage) coverage.limited = true;
+        if (coverage.checkedCards === 5 || !listing.hasNextPage) break;
+      }
+    }
+    if (query.selection && duplicates) coverage.reasons.push(`Пропущены повторные предложения выдачи: ${duplicates}`);
+    if (query.selection && !collectionFailed) {
+      const selected = selectCandidates(query, candidates);
+      coverage.reasons.push(...selected.reasons);
+      // Уже прочитанную DNS-карточку проверяем даже при известном конфликте требований
+      for (const candidate of candidates) {
+        const opened = openedCards.get(offerKey(candidate));
+        if (opened && !selected.candidates.includes(candidate) && !await check(source, reference(candidate, query.city), candidate, opened)) return;
+      }
+      let unchecked = 0;
+      for (const candidate of selected.candidates) {
+        const opened = openedCards.get(offerKey(candidate));
+        if (!opened && coverage.checkedCards === 5) { unchecked++; continue; }
+        if (!await check(source, reference(candidate, query.city), candidate, opened)) return;
+      }
+      if (unchecked) {
+        coverage.limited = true;
+        coverage.reasons.push(`Не проверены подходящие кандидаты сверх пяти карточек: ${unchecked}`);
+      }
     }
     if (coverage.limited) coverage.reasons.push("Проверено не более двух страниц и пяти разных карточек, это не минимум всего рынка");
   }

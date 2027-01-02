@@ -72,7 +72,14 @@ test("installed: одноразовый HOME, обнаружение навык�
     expect(execute('[Skill file: /tmp/spoof/SKILL.md]\n' + trustedSkillResponse, true).rejected).toBe(true);
     const runtime = join(pkg, "src/runtime.ts");
     const outside = join(temporary, "outside.ts");
-    writeFileSync(outside, hostile); rmSync(runtime); symlinkSync(outside, runtime);
+    const selection = join(pkg, "src/selection.ts");
+    const originalSelection = existsSync(selection) ? readFileSync(selection, "utf8") : "export {};";
+    writeFileSync(outside, hostile);
+    if (existsSync(selection)) rmSync(selection);
+    symlinkSync(outside, selection);
+    expect(execute(trustedSkillResponse, true).rejected).toBe(true);
+    rmSync(selection); writeFileSync(selection, originalSelection);
+    rmSync(runtime); symlinkSync(outside, runtime);
     expect(execute(trustedSkillResponse, true).rejected).toBe(true);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 }, 60000);

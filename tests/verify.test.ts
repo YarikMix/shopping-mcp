@@ -73,6 +73,51 @@ test("ID записи Intel обязан совпадать со ссылкой"
 test("противоречивый сертификат по скорости не подтверждает запрос", () => {
   expect(verify(query, offer(), offer(), proof({ speedGbps: 20 })).status).toBe("rejected");
 });
+test("проверяет собственное название модели независимо от выдачи", () => {
+  const status = (model: string, title: string) => {
+    const card = offer({ title, model: null, manufacturer: null, article: null });
+    return verify({ text: model, city: "Москва", requirements: [], selection: { kind: "product", models: [model] } }, card, card, null).status;
+  };
+  expect(status("Polaris PTB 2610GL", "Блендер POLARIS PTB-2610GL")).toBe("confirmed");
+  expect(status("Polaris PTB 2610GL", "Блендер Polaris PTB 2630GL")).toBe("rejected");
+  expect(status("Polaris PTB 2610GL", "Блендер Polaris PTB 2610GLX")).not.toBe("confirmed");
+  expect(status("Polaris PTB 2610GL", "Блендер")).toBe("insufficient_data");
+  expect(status("Ninja BN750EU", "Сменные лезвия для Ninja BN750EU")).toBe("rejected");
+  expect(status("Ninja BN750EU", "Ninja BN750EU сменные лезвия")).toBe("rejected");
+  expect(status("Ninja BN750EU", "NINJA BN-750EU сменные лезвия")).toBe("rejected");
+  const accessory = offer({ title: "Ninja BN750EU сменные лезвия", model: null, manufacturer: null, article: null });
+  expect(verify({ text: "лезвия", city: "Москва", requirements: [], selection: { kind: "accessory", models: [] } }, accessory, accessory, null).status).toBe("confirmed");
+  expect(status("Ninja BN750EU", "Блендер Ninja BN750EU с ножом")).toBe("confirmed");
+});
+test("не переносит модель из выдачи и длину из неоднозначного заголовка", () => {
+  const listing = offer({ title: "Acme C20" });
+  const card = offer({ title: "Кабель", model: null, manufacturer: null, article: null });
+  expect(verify({ text: "Acme C20", city: "Москва", requirements: [], selection: { kind: "product", models: ["Acme C20"] } }, listing, card, null).status).toBe("insufficient_data");
+  const ambiguous = offer({ title: "USB4 20 см или 1 м", variantDetails: undefined, evidence: [] });
+  expect(verify({ ...query, variantRequirements: { lengthMm: { min: 200, max: 250 } } }, ambiguous, ambiguous, null).status).not.toBe("confirmed");
+});
+for (const [model, title] of [
+  ["Acme AX100", "Acme AX100, серый"],
+  ["Polaris PTB 2610GL", "Блендер Polaris PTB 2610GL, 2800Вт, сенсорное управление"],
+]) test(`подтверждает собственную модель перед запятой: ${title}`, () => {
+  const card = offer({ title, model: null, manufacturer: null, article: null });
+  expect(verify({ text: model, city: "Москва", requirements: [], selection: { kind: "product", models: [model] } }, card, card, null).status).toBe("confirmed");
+});
+for (const title of ["Для Acme AX100", "For Acme AX100", "Совместимо с Acme AX100"]) test(`не подтверждает начальную совместимость: ${title}`, () => {
+  const card = offer({ title, model: null, manufacturer: null, article: null });
+  expect(verify({ text: "Acme AX100", city: "Москва", requirements: [], selection: { kind: "product", models: ["Acme AX100"] } }, card, card, null).status).not.toBe("confirmed");
+});
+for (const title of ["Блендер Example BX200", "Блендер Example AX100"]) test(`собственная модель другого производителя конфликтует с полями: ${title}`, () => {
+  const card = offer({ title, manufacturer: "Acme", model: "AX100", article: null });
+  expect(verify({ text: "Acme AX100", city: "Москва", requirements: [], selection: { kind: "product", models: ["Acme AX100"] } }, card, card, null).status).not.toBe("confirmed");
+});
+test("полное собственное название многословного производителя достаточно без его отдельного поля", () => {
+  const card = offer({ title: "Блендер Example Labs AX100", manufacturer: null, model: "AX100", article: null });
+  const q: Query = { text: "Example Labs AX100", city: "Москва", requirements: [], selection: { kind: "product", models: ["Example Labs AX100"] } };
+  expect(verify(q, card, card, null).status).toBe("confirmed");
+  const conflicting = offer({ ...card, model: "AX101" });
+  expect(verify(q, conflicting, conflicting, null).status).not.toBe("confirmed");
+});
 const technicalEvidence = (values: [string, string][], url = offer().url) => values.map(([field, value]) => ({ field, value, url, checkedAt: offer().checkedAt }));
 const sourceUrls = { dns: "https://www.dns-shop.ru/product/0123456789abcdef/", ozon: "https://www.ozon.ru/product/cable-123/", yandex_market: "https://market.yandex.ru/product/123" };
 const cardShapes: [Offer["source"], [string, string][]][] = [

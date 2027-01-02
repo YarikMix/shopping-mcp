@@ -438,6 +438,7 @@ const arrivals = [
   ["ozon", "search", "https://www.ozon.ru/search/?text=cable&page=1", "https://www.ozon.ru/search/?__rr=1&from_global=true&text=cable"],
   ["ozon", "search", "https://www.ozon.ru/search/?text=cable&page=1", "https://www.ozon.ru/search/?text=cable&from_global=true&__rr=1"],
   ["ozon", "search", "https://www.ozon.ru/search/?text=cable&page=1", "https://www.ozon.ru/category/cables/usb/?__rr=1&abt_att=1&brand_was_predicted=true&category_was_predicted=true&deny_category_prediction=true&text=cable"],
+  ["ozon", "search", "https://www.ozon.ru/search/?text=cable&page=1", "https://www.ozon.ru/category/cables-123/?category_was_predicted=true&deny_category_prediction=true&text=cable"],
   ["ozon", "card", "https://www.ozon.ru/product/cable-123/", "https://www.ozon.ru/product/cable-123/?sh=Abc_123-xyz"],
 ] as const;
 for (const landing of [
@@ -512,6 +513,142 @@ function landingFixture(initial: string, landing: string, snapshot = landing, af
   }
   return f;
 }
+const ozonCategorySearch = "https://www.ozon.ru/search/?text=cable&page=1";
+const ozonCategoryLanding = "https://www.ozon.ru/category/cables-123/?category_was_predicted=true&deny_category_prediction=true&text=cable";
+for (const [name, initial, landing] of [
+  ["вторая страница", ozonCategorySearch.replace("page=1", "page=2"), ozonCategoryLanding],
+  ["нет страницы", ozonCategorySearch.replace("&page=1", ""), ozonCategoryLanding],
+  ["другой текст", ozonCategorySearch, ozonCategoryLanding.replace("text=cable", "text=other")],
+  ["нет текста", ozonCategorySearch, ozonCategoryLanding.replace("&text=cable", "")],
+  ["нет category флага", ozonCategorySearch, ozonCategoryLanding.replace("category_was_predicted=true&", "")],
+  ["нет deny флага", ozonCategorySearch, ozonCategoryLanding.replace("deny_category_prediction=true&", "")],
+  ["другой category флаг", ozonCategorySearch, ozonCategoryLanding.replace("category_was_predicted=true", "category_was_predicted=false")],
+  ["другой deny флаг", ozonCategorySearch, ozonCategoryLanding.replace("deny_category_prediction=true", "deny_category_prediction=1")],
+  ["неизвестный параметр", ozonCategorySearch, ozonCategoryLanding + "&extra=1"],
+  ["дубликат текста", ozonCategorySearch, ozonCategoryLanding + "&text=cable"],
+  ["дубликат category флага", ozonCategorySearch, ozonCategoryLanding + "&category_was_predicted=true"],
+  ["дубликат deny флага", ozonCategorySearch, ozonCategoryLanding + "&deny_category_prediction=true"],
+  ["brand флаг", ozonCategorySearch, ozonCategoryLanding + "&brand_was_predicted=true"],
+  ["brand параметр", ozonCategorySearch, ozonCategoryLanding + "&brand=123"],
+  ["служебная пара", ozonCategorySearch, ozonCategoryLanding + "&__rr=1&abt_att=1"],
+  ["один служебный параметр", ozonCategorySearch, ozonCategoryLanding + "&__rr=1"],
+  ["параметр страницы", ozonCategorySearch, ozonCategoryLanding + "&page=1"],
+  ["чужой origin", ozonCategorySearch, ozonCategoryLanding.replace("www.ozon.ru", "example.org")],
+  ["hash", ozonCategorySearch, ozonCategoryLanding + "#other"],
+  ["нет раздела", ozonCategorySearch, ozonCategoryLanding.replace("cables-123/", "")],
+  ["нет конечного слеша", ozonCategorySearch, ozonCategoryLanding.replace("cables-123/", "cables-123")],
+  ["два сегмента без brand флага", ozonCategorySearch, ozonCategoryLanding.replace("cables-123/", "cables-123/usb/")],
+  ["кодированный разделитель", ozonCategorySearch, ozonCategoryLanding.replace("cables-123/", "cables%2F123/")],
+  ["недопустимый символ", ozonCategorySearch, ozonCategoryLanding.replace("cables-123/", "cables.123/")],
+] as const) test(`Ozon category arrival отвергает ${name} до чтения`, async () => {
+  const { readPage } = await browser();
+  const f = landingFixture(initial, landing);
+  const result = await readPage(f.tool, { ...pageRequest, operation: "search", url: initial, identity: undefined });
+  expect(result.status).toBe("stopped");
+  expect(f.wasEvaluated()).toBe(false);
+});
+test("Ozon category arrival сохраняет исходный запрос и возвращает принятый адрес", async () => {
+  const { readPage } = await browser();
+  const f = landingFixture(ozonCategorySearch, ozonCategoryLanding);
+  const create = f.tool.mcp__chrome_devtools_new_page;
+  f.tool.mcp__chrome_devtools_new_page = async args => {
+    expect(args.url).toBe(ozonCategorySearch);
+    return create(args);
+  };
+  expect(await readPage(f.tool, { ...pageRequest, operation: "search", url: ozonCategorySearch, identity: undefined })).toMatchObject({ status: "ok", url: ozonCategoryLanding });
+});
+for (const change of ["url", "document"] as const) test(`Ozon category arrival запрещает подмену ${change} после привязки`, async () => {
+  const { readPage } = await browser();
+  const f = landingFixture(ozonCategorySearch, ozonCategoryLanding, ozonCategoryLanding, change === "url" ? ozonCategorySearch : ozonCategoryLanding);
+  if (change === "document") {
+    const snapshot = f.tool.mcp__chrome_devtools_take_snapshot;
+    f.tool.mcp__chrome_devtools_take_snapshot = async args => {
+      const result = await snapshot(args) as { details: { structuredContent: { snapshot: { id: string } } } };
+      if (f.wasEvaluated()) result.details.structuredContent.snapshot.id = "replacement-document";
+      return result;
+    };
+  }
+  const result = await readPage(f.tool, { ...pageRequest, operation: "search", url: ozonCategorySearch, identity: undefined });
+  expect(result.status).toBe("stopped");
+  expect(f.wasEvaluated()).toBe(true);
+});
+test("Ozon category arrival нельзя передать как новый запрос браузеру", async () => {
+  const { readPage } = await browser();
+  const f = landingFixture(ozonCategoryLanding, ozonCategoryLanding);
+  expect((await readPage(f.tool, { ...pageRequest, operation: "search", url: ozonCategoryLanding, identity: undefined })).status).toBe("stopped");
+  expect(f.calls).toEqual([]);
+});
+const dnsExactSearch = "https://www.dns-shop.ru/search/?q=Acme+C20&p=1";
+const dnsExactLanding = "https://www.dns-shop.ru/product/12345678abcdd582/kabel-acme-c20/";
+test("DNS exact arrival допускает полное обозначение только в первой выдаче и возвращает закреплённый URL", async () => {
+  const { readPage } = await browser();
+  const f = landingFixture(dnsExactSearch, dnsExactLanding);
+  const result = await readPage(f.tool, { ...pageRequest, source: "dns", operation: "search", url: dnsExactSearch, exactModel: "Acme C20", identity: undefined });
+  expect(result).toMatchObject({ status: "ok", url: dnsExactLanding });
+  expect(f.wasEvaluated()).toBe(true);
+  expect(f.calls.filter(call => call.name.endsWith("new_page"))).toHaveLength(1);
+});
+for (const [name, initial, landing, model] of [
+  ["чужой origin", dnsExactSearch, dnsExactLanding.replace("www.dns-shop.ru", "example.org"), "Acme C20"],
+  ["соседняя модель", dnsExactSearch, dnsExactLanding.replace("c20/", "c25/"), "Acme C20"],
+  ["буквенный суффикс", dnsExactSearch, dnsExactLanding.replace("c20/", "c20x/"), "Acme C20"],
+  ["цифровой суффикс", dnsExactSearch, dnsExactLanding.replace("c20/", "c200/"), "Acme C20"],
+  ["разделённый суффикс", dnsExactSearch, dnsExactLanding.replace("c20/", "c20-2/"), "Acme C20"],
+  ["нет производителя", dnsExactSearch, dnsExactLanding.replace("acme-", ""), "Acme C20"],
+  ["чужой ID", dnsExactSearch, dnsExactLanding.replace("abcdd582", "abcdd58z"), "Acme C20"],
+  ["ID без slug", dnsExactSearch, "https://www.dns-shop.ru/product/12345678abcdd582/", "Acme C20"],
+  ["query карточки", dnsExactSearch, dnsExactLanding + "?q=Acme+C20", "Acme C20"],
+  ["hash карточки", dnsExactSearch, dnsExactLanding + "#model", "Acme C20"],
+  ["пустой query карточки", dnsExactSearch, dnsExactLanding + "?", "Acme C20"],
+  ["пустой hash карточки", dnsExactSearch, dnsExactLanding + "#", "Acme C20"],
+  ["другой q", dnsExactSearch.replace("C20", "C25"), dnsExactLanding, "Acme C20"],
+  ["нет p", dnsExactSearch.replace("&p=1", ""), dnsExactLanding, "Acme C20"],
+  ["дубликат q", dnsExactSearch + "&q=Acme+C20", dnsExactLanding, "Acme C20"],
+  ["чужой параметр", dnsExactSearch + "&category=0123456789abcdef", dnsExactLanding, "Acme C20"],
+  ["вторая страница", dnsExactSearch.replace("p=1", "p=2"), dnsExactLanding, "Acme C20"],
+  ["обычный поиск", dnsExactSearch, dnsExactLanding, undefined],
+] as const) test(`DNS exact arrival отвергает ${name} без evaluate и повтора`, async () => {
+  const { readPage } = await browser();
+  const f = landingFixture(initial, landing);
+  expect((await readPage(f.tool, { ...pageRequest, source: "dns", operation: "search", url: initial, exactModel: model, identity: undefined })).status).toBe("stopped");
+  expect(f.wasEvaluated()).toBe(false);
+  expect(f.calls.filter(call => call.name.endsWith("new_page")).length).toBeLessThanOrEqual(1);
+});
+for (const snapshot of [dnsExactSearch, dnsExactLanding.replace("12345678", "22345678")]) test(`DNS pin первого наблюдения сверяется с корнем снимка ${snapshot}`, async () => {
+  const { readPage } = await browser();
+  const f = landingFixture(dnsExactSearch, dnsExactLanding, snapshot);
+  expect((await readPage(f.tool, { ...pageRequest, source: "dns", operation: "search", url: dnsExactSearch, exactModel: "Acme C20", identity: undefined })).status).toBe("stopped");
+  expect(f.wasEvaluated()).toBe(false);
+});
+for (const change of ["url", "document"] as const) test(`DNS accepted arrival не позволяет последующую подмену ${change}`, async () => {
+  const { readPage } = await browser();
+  const f = landingFixture(dnsExactSearch, dnsExactLanding, dnsExactLanding, change === "url" ? dnsExactLanding.replace("12345678", "22345678") : dnsExactLanding);
+  if (change === "document") {
+    const snapshot = f.tool.mcp__chrome_devtools_take_snapshot;
+    f.tool.mcp__chrome_devtools_take_snapshot = async args => {
+      const result = await snapshot(args) as { details: { structuredContent: { snapshot: { id: string } } } };
+      if (f.wasEvaluated()) result.details.structuredContent.snapshot.id = "replacement-document";
+      return result;
+    };
+  }
+  expect((await readPage(f.tool, { ...pageRequest, source: "dns", operation: "search", url: dnsExactSearch, exactModel: "Acme C20", identity: undefined })).status).toBe("stopped");
+  expect(f.wasEvaluated()).toBe(true);
+  expect(f.calls.filter(call => call.name.endsWith("evaluate_script"))).toHaveLength(1);
+});
+test("DNS pause сохраняет принятый адрес и документ без создания второй вкладки", async () => {
+  const { readPage, resumePage } = await browser();
+  const request = { ...pageRequest, source: "dns" as const, operation: "search" as const, url: dnsExactSearch, exactModel: "Acme C20", identity: undefined };
+  const paused = await readPage(landingFixture(dnsExactSearch, dnsExactLanding, dnsExactLanding, dnsExactLanding, "captcha").tool, request);
+  expect(paused.status).toBe("paused");
+  if (paused.status !== "paused") return;
+  const same = landingFixture(dnsExactSearch, dnsExactLanding, dnsExactLanding, dnsExactLanding, undefined, true);
+  expect(await resumePage(same.tool, paused.paused)).toMatchObject({ status: "ok", url: dnsExactLanding });
+  expect(same.calls.filter(call => call.name.endsWith("new_page"))).toEqual([]);
+  const changed = landingFixture(dnsExactSearch, dnsExactSearch, dnsExactSearch, dnsExactSearch, undefined, true);
+  expect((await resumePage(changed.tool, paused.paused)).status).toBe("stopped");
+  expect(changed.wasEvaluated()).toBe(false);
+});
+
 for (const freezeEarly of [false, true]) test(`канонизация разрешена только до первого snapshot: ${freezeEarly}`, async () => {
   const { readPage } = await browser();
   const initial = "https://www.ozon.ru/search/?text=cable&page=1";
@@ -551,6 +688,7 @@ test("snapshot другого URL блокирует evaluate даже на то
 for (const landing of [
   "https://www.ozon.ru/search/?from_global=true&text=cable",
   "https://www.ozon.ru/search/?__rr=1&from_global=true&text=cable",
+  ozonCategoryLanding,
 ]) test(`принятый href заморожен после evaluate и через pause ${landing}`, async () => {
   const { readPage, resumePage } = await browser();
   const initial = "https://www.ozon.ru/search/?text=cable&page=1";
