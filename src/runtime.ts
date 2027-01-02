@@ -255,8 +255,8 @@ async function collectAlternatives(session: Session, io: ShoppingIO, query: Quer
     coverage.pages++;
     if (expanded) coverage.expanded = true;
     const text = expanded ? policy.widerText : policy.exactText;
-    // Только исходная строка разрешает проверяемый переход DNS на точную карточку
-    const searchQuery: Query = { ...query, text, selection: expanded ? undefined : { kind: "product", models: [text] } };
+    // Исходная модель проверяет товар, полная строка отдельно связывает переход DNS
+    const searchQuery: Query = { ...query, text, selection: expanded ? undefined : query.selection };
     const listing = await adapters[coverage.source].search(searchQuery, expanded ? 1 : coverage.pages, io);
     coverage.checkedAt = listing.checkedAt;
     coverage.reasons.push(...listing.reasons);

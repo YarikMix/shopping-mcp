@@ -916,10 +916,10 @@ test("фасовки всех магазинов проверяются до в�
   expect(result.comparison.alternatives ?? []).toEqual([]);
   expect(openedSkus(b.events)).toEqual(["123", "124"]);
 });
-test("уже открытая DNS-карточка учитывается один раз в режиме альтернатив", async () => {
-  const landing = "https://www.dns-shop.ru/product/12345678abcdd582/acme-c20-cable/";
-  const b = dnsLandingBoundary({ arrive: () => landing, document: () => dnsDocument({ title: "Acme C20 cable" }) });
-  const request: Query = { ...dnsExact, text: "Acme C20 cable", alternatives: { kind: "coded", brand: "Acme", category: "cable", exactText: "Acme C20 cable", widerText: "Example D20 cable", replacementModel: "Example D20", allowPack: false, allowBrand: true } };
+for (const [text, slug] of [["Acme C20 cable", "acme-c20-cable"], ["cable Acme C20", "cable-acme-c20"]]) test(`уже открытая DNS-карточка учитывается один раз в режиме альтернатив: ${text}`, async () => {
+  const landing = `https://www.dns-shop.ru/product/12345678abcdd582/${slug}/`;
+  const b = dnsLandingBoundary({ arrive: () => landing, document: () => dnsDocument({ title: text }) });
+  const request: Query = { ...dnsExact, text, alternatives: { kind: "coded", brand: "Acme", category: "cable", exactText: text, widerText: "Example D20 cable", replacementModel: "Example D20", allowPack: false, allowBrand: true } };
   const result = await runShopping(b.tool, request);
   expect(result.comparison.offers[0]).toMatchObject({ status: "confirmed", reasons: [] });
   expect(result.coverage[0]).toMatchObject({ checkedCards: 1, pages: 1, expanded: false });
@@ -1104,6 +1104,38 @@ for (const decision of ["continue", "cancel", "lost"] as const) test(`капча
       expect(resumed?.state).toBe("stopped");
       expect(resumed?.stop?.reason).toBe(decision === "cancel" ? "cancelled" : "target_lost");
       expect(openedSkus(b.events)).toEqual(openedSkus(before));
+    }
+    expect(searches).toEqual([["сироп Barline Ваниль 375 мл", 1], ["сироп Ваниль", 1]]);
+  }, 0, false, { search: (text, page) => { searches.push([text, page]); return { ...search(text, page), mode: text === syrup.text ? undefined : "render" }; } });
+});
+for (const decision of ["continue", "cancel"] as const) test(`пауза расширения сохраняет прочитанные наблюдения, дедупликацию и пять карточек: ${decision}`, async () => {
+  const first = ["101", "102"].map(sku => ({ sku, title: packSyrup }));
+  const expanded = ["101", "102", "103", "104", "105", "106"].map(sku => ({ sku, title: packSyrup }));
+  const search: SearchPages = text => ({ items: text === syrup.text ? first : expanded });
+  const cards = Object.fromEntries(expanded.map(item => [item.sku, { title: packSyrup, properties: [] }]));
+  const searches: [string, number][] = [];
+  const b = boundary({ skuFromUrl: true, city: "", cards, search, pauseCard: "https://www.ozon.ru/search/?text=%D1%81%D0%B8%D1%80%D0%BE%D0%BF+%D0%92%D0%B0%D0%BD%D0%B8%D0%BB%D1%8C&page=1" });
+  await withPublic(async () => {
+    const paused = await runShopping(b.tool, syrup);
+    expect(paused.state).toBe("paused");
+    expect(paused.coverage[0]).toMatchObject({ pages: 2, checkedCards: 2, expanded: true });
+    expect(openedSkus(b.events)).toEqual(["101", "102"]);
+    expect(paused.comparison.offers.map(item => [item.offer.sku, item.status, item.offer.city, item.offer.priceKopecks])).toEqual([["101", "insufficient_data", null, 100000], ["102", "insufficient_data", null, 100000]]);
+    const before = [...b.events];
+    b.clear();
+    const resumed = await resumeShopping(b.tool, decision);
+    expect(resumed?.comparison.offers.slice(0, 2)).toEqual(paused.comparison.offers);
+    expect(resumed?.comparison.available).toEqual([]);
+    if (decision === "continue") {
+      expect(resumed?.state).toBe("complete");
+      expect(resumed?.coverage[0]).toMatchObject({ pages: 2, checkedCards: 5, expanded: true, limited: true });
+      expect(openedSkus(b.events)).toEqual(["101", "102", "103", "104", "105"]);
+      expect(resumed?.comparison.alternatives?.map(item => [item.offer.sku, item.status])).toEqual([["101", "insufficient_data"], ["102", "insufficient_data"], ["103", "insufficient_data"], ["104", "insufficient_data"], ["105", "insufficient_data"]]);
+    } else {
+      expect(resumed?.stop?.reason).toBe("cancelled");
+      expect(resumed?.coverage[0]).toMatchObject({ pages: 2, checkedCards: 2, expanded: true });
+      expect(b.events).toEqual(before);
+      expect(resumed?.comparison.alternatives?.map(item => item.offer.sku)).toEqual(["101", "102"]);
     }
     expect(searches).toEqual([["сироп Barline Ваниль 375 мл", 1], ["сироп Ваниль", 1]]);
   }, 0, false, { search: (text, page) => { searches.push([text, page]); return { ...search(text, page), mode: text === syrup.text ? undefined : "render" }; } });

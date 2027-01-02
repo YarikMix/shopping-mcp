@@ -390,9 +390,15 @@ export async function searchDns(query: Query, page: number, io: ShoppingIO): Pro
   const url = new URL("https://www.dns-shop.ru/search/");
   url.searchParams.set("q", query.text); url.searchParams.set("p", String(page));
   if (!readAddress({ source: "dns", operation: "search", url: url.href })) return { ...base, reasons: ["invalid_search"] };
-  const exactModel = page === 1 ? query.selection?.models.find(model => model === query.text) : undefined;
+  let exactModel: string | undefined;
+  if (page === 1) {
+    if (query.alternatives) {
+      if (query.text === query.alternatives.exactText && query.selection?.models.length === 1) exactModel = query.selection.models[0];
+    } else exactModel = query.selection?.models.find(model => model === query.text);
+  }
   let openedCard: Offer | undefined;
-  const result = await io.readPage<Listing>({ source: "dns", operation: "search", url: url.href, exactModel, extractor, decode(fields) {
+  // Транспорт связывает q и slug с полным запросом, декодер проверяет исходное обозначение
+  const result = await io.readPage<Listing>({ source: "dns", operation: "search", url: url.href, exactModel: exactModel ? query.text : undefined, extractor, decode(fields) {
     if (!object(fields)) return { ...base, reasons: ["layout_unknown"] };
     if (fields.status === "ok") {
       const offer = offerFrom(fields.offer, checkedAt);
