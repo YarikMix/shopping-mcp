@@ -2,7 +2,7 @@ import { checkBrowser, readPage, resumePage } from "./browser.ts";
 import type { BrowserBinding, BrowserFailure } from "./browser.ts";
 import { readAddress, readPublic } from "./http.ts";
 import { compare } from "./compare.ts";
-import { validSelection, selectCandidates } from "./selection.ts";
+import { validSelection, selectCandidates, validAlternatives } from "./selection.ts";
 import { verify, withVariantDetails } from "./verify.ts";
 import { lookupCertification } from "./registry.ts";
 import { searchDns, readDnsCard, readDnsDetails } from "./sources/dns.ts";
@@ -18,7 +18,7 @@ function keys(value: unknown, allowed: string[]): value is Record<string, unknow
 const text = (value: unknown, maximum: number) => typeof value === "string" && value.trim().length > 0 && value.length <= maximum && !/[\x00-\x1f\x7f]/.test(value);
 const nonnegative = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 function validQuery(query: unknown): query is Query {
-  if (!keys(query, ["text", "url", "city", "sources", "requirements", "variantRequirements", "dnsDetails", "selection"])) return false;
+  if (!keys(query, ["text", "url", "city", "sources", "requirements", "variantRequirements", "dnsDetails", "selection", "alternatives"])) return false;
   if (Object.hasOwn(query, "text") === Object.hasOwn(query, "url")) return false;
   if (Object.hasOwn(query, "selection") && (Object.hasOwn(query, "url") || !validSelection(query.selection))) return false;
   if (typeof query.city !== "string" || query.city.length > 80 || /[\x00-\x1f\x7f]/.test(query.city)) return false;
@@ -39,7 +39,7 @@ function validQuery(query: unknown): query is Query {
     if (variant.connectors !== undefined && (!Array.isArray(variant.connectors) || variant.connectors.length !== 2 || !variant.connectors.every(value => ["usb_c_male", "usb_c_female", "other"].includes(value)))) return false;
     if (variant.certification !== undefined && !["usb_if", "thunderbolt", "either"].includes(variant.certification as string)) return false;
   }
-  return true;
+  return validAlternatives(query as Query);
 }
 function matchesListing(listing: Offer, card: Offer): boolean {
   // Обогащение допустимо только после привязки к той же ссылке, SKU и продавцу
