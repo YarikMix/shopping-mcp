@@ -19,11 +19,27 @@ export type VariantDetails = {
   evidence: Evidence[];
 };
 export type Selection = { kind: "product" | "accessory"; models: string[] };
+export type AlternativePolicy = {
+  brand: string;
+  category: string;
+  exactText: string;
+  widerText: string;
+  kind: "descriptive" | "coded";
+  pack?: { field: string; value: number; unit: "ml" | "g" };
+  allowPack: boolean;
+  allowBrand: boolean;
+  replacementModel?: string;
+};
+export type ProductMatch = (
+  | { kind: "exact" | "unknown" | "excluded" }
+  | { kind: "pack" | "brand"; requested: string; actual: string }
+) & { quantity?: { value: number; unit: "ml" | "g" }; evidence: Evidence[] };
 export type Query = ({ text: string; url?: never; selection?: Selection } | { url: string; text?: string; selection?: never }) & {
   city: string;
   sources?: Source[];
   requirements: Requirement[];
   variantRequirements?: VariantRequirements;
+  alternatives?: AlternativePolicy;
   dnsDetails?: { stock?: boolean; history?: boolean };
 };
 
@@ -182,6 +198,9 @@ export interface VerifiedOffer {
   proof: RegistryProof | null;
   dnsDetails?: DnsDetails;
   priceChanged: boolean;
+  alternative?: { kind: "pack" | "brand"; requested: string; actual: string; evidence: Evidence[] };
+  quantity?: { value: number; unit: "ml" | "g" };
+  unitPrice?: { unit: "l" | "kg"; kopecks: number | null; conditionalKopecks: number | null };
 }
 export interface Comparison {
   offers: VerifiedOffer[];
@@ -189,6 +208,7 @@ export interface Comparison {
   lowestPrice: VerifiedOffer[];
   lowestTotal: VerifiedOffer[];
   totalComparable: boolean;
+  alternatives?: VerifiedOffer[];
 }
 export type SourceCoverage = {
   source: Source;
@@ -197,6 +217,7 @@ export type SourceCoverage = {
   candidates: number;
   checkedCards: number;
   limited: boolean;
+  expanded?: boolean;
   reasons: string[];
   checkedAt: string;
 };

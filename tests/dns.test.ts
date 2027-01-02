@@ -3,7 +3,7 @@ import { runInNewContext } from "node:vm";
 import { readPage } from "../src/browser.ts";
 import { readAddress } from "../src/http.ts";
 import { verify } from "../src/verify.ts";
-import type { PageData, PageRead, ShoppingIO, Tool } from "../src/types.ts";
+import type { PageData, PageRead, Query, ShoppingIO, Tool } from "../src/types.ts";
 
 const origin = "https://www.dns-shop.ru";
 const id = "12345678abcdd582";
@@ -160,6 +160,56 @@ function liveCard(records: unknown[] = [productRecord()], code?: string, availab
   ]);
 }
 
+for (const scenario of ["exact", "wrong_model", "wide"] as const) test(`точный DNS-переход связывает полный поиск и проверяет исходную модель: ${scenario}`, async () => {
+  const { searchDns } = await adapter();
+  const arrivedUrl = `${origin}/product/${id}/cable-acme-c20/`;
+  const model = scenario === "wrong_model" ? "C25" : "C20";
+  const doc = documentOf([n("div", { "data-product-card": guid }, "", [
+    n("h1", { class: "product-card-top__title" }, `cable Acme ${model}`),
+    n("div", { class: "product-card-top__code" }, "Код товара: 1234567"),
+    n("div", { class: "product-buy__price" }, "1 000 ₽"),
+    n("div", { class: "available" }, "В наличии"),
+    n("button", { class: "buy-btn" }, "Купить"),
+    ...[["Модель", model], ["Производитель", "Acme"]].map(([field, value]) => n("div", { class: "product-characteristics__spec" }, "", [n("span", { class: "product-characteristics__spec-title" }, field), n("span", { class: "product-characteristics__spec-value" }, value)])),
+  ])]);
+  const q: Query = { text: scenario === "wide" ? "cable" : "cable Acme C20", city: "Москва", requirements: [], selection: { kind: "product", models: ["Acme C20"] }, alternatives: { kind: "coded", brand: "Acme", category: "cable", exactText: "cable Acme C20", widerText: "cable", allowPack: false, allowBrand: true, replacementModel: "Example D20" } };
+  const { io, requests } = ioFor(doc, { arrivedUrl });
+  const result = await searchDns(q, 1, { ...io, async readPage(request) {
+    const read = await io.readPage(request);
+    return read.status === "ok" ? { ...read, url: arrivedUrl } : read;
+  } });
+  expect(requests[0]?.url).toBe(scenario === "wide" ? "https://www.dns-shop.ru/search/?q=cable&p=1" : "https://www.dns-shop.ru/search/?q=cable+Acme+C20&p=1");
+  expect(requests[0]?.exactModel).toBe(scenario === "wide" ? undefined : "cable Acme C20");
+  if (scenario === "exact") {
+    expect(result.status).toBe("candidates");
+    expect(result.openedCard).toMatchObject({ url: arrivedUrl, manufacturer: "Acme", model: "C20", sku: "1234567" });
+  } else {
+    expect(result.status).toBe("unrecognized");
+    expect(result.reasons).toContain("identity_mismatch");
+    expect(result.openedCard).toBeUndefined();
+  }
+});
+
+for (const scenario of ["exact", "flavor", "variant", "wide", "wrong_arrival"] as const) test(`описательный DNS-переход проверяет свойства, а не порядок слов: ${scenario}`, async () => {
+  const { searchDns } = await adapter();
+  const arrivedUrl = `${origin}/product/${id}/syrup-barline-vanilla-375-ml/`;
+  const title = scenario === "flavor" ? "Barline Syrup Vanilla Cinnamon 375 ml" : "Barline Syrup Vanilla 375 ml";
+  const doc = documentOf([n("div", { "data-product-card": guid }, "", [
+    n("h1", { class: "product-card-top__title" }, title),
+    n("div", { class: "product-card-top__code" }, "Код товара: 1234567"),
+    ...(scenario === "variant" ? [n("div", { class: "product-characteristics__spec" }, "", [n("span", { class: "product-characteristics__spec-title" }, "Вариант"), n("span", { class: "product-characteristics__spec-value" }, "1 l")])] : []),
+  ])]);
+  const q: Query = { text: scenario === "wide" ? "syrup Vanilla" : "syrup Barline Vanilla 375 ml", city: "Москва", requirements: [{ field: "flavor", value: "Vanilla" }, { field: "volume", value: "375 ml" }], selection: { kind: "product", models: ["Barline Vanilla"] }, alternatives: { kind: "descriptive", brand: "Barline", category: "syrup", exactText: "syrup Barline Vanilla 375 ml", widerText: "syrup Vanilla", pack: { field: "volume", value: 375, unit: "ml" }, allowPack: true, allowBrand: true } };
+  const { io, requests } = ioFor(doc, { arrivedUrl });
+  const result = await searchDns(q, 1, { ...io, async readPage(request) {
+    const read = await io.readPage(request);
+    return read.status === "ok" ? { ...read, url: scenario === "wrong_arrival" ? `${origin}/product/aaaaaaaaaaaaaaaa/` : arrivedUrl } : read;
+  } });
+  expect(requests[0]?.exactModel).toBe(scenario === "wide" ? undefined : "syrup Barline Vanilla 375 ml");
+  expect(result.status).toBe(scenario === "exact" ? "candidates" : "unrecognized");
+  if (scenario === "exact") expect(result.openedCard).toMatchObject({ title, sku: "1234567", url: arrivedUrl });
+  else expect(result.openedCard).toBeUndefined();
+});
 test("реальная пустая DNS выдача исключает 24 основные посторонние плитки", async () => {
   const { searchDns } = await adapter();
   const doc = liveDocument([n("h1", { class: "title" }, "По вашему запросу ничего не найдено"), listing(Array.from({ length: 24 }, () => tile()))]);

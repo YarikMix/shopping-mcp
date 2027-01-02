@@ -1,5 +1,5 @@
 import { readAddress } from "../http.ts";
-import { checkSelection } from "../selection.ts";
+import { checkSelection, classifyProduct } from "../selection.ts";
 import type { CardResult, DnsDetails, Evidence, Listing, Offer, OfferRef, Query, ShoppingIO } from "../types.ts";
 
 // Общая статическая проверка встраивается без данных страницы или пользователя
@@ -390,13 +390,22 @@ export async function searchDns(query: Query, page: number, io: ShoppingIO): Pro
   const url = new URL("https://www.dns-shop.ru/search/");
   url.searchParams.set("q", query.text); url.searchParams.set("p", String(page));
   if (!readAddress({ source: "dns", operation: "search", url: url.href })) return { ...base, reasons: ["invalid_search"] };
-  const exactModel = page === 1 ? query.selection?.models.find(model => model === query.text) : undefined;
+  let exactModel: string | undefined;
+  if (page === 1) {
+    if (query.alternatives) {
+      if (query.text === query.alternatives.exactText && query.selection?.models.length === 1) exactModel = query.selection.models[0];
+    } else exactModel = query.selection?.models.find(model => model === query.text);
+  }
   let openedCard: Offer | undefined;
-  const result = await io.readPage<Listing>({ source: "dns", operation: "search", url: url.href, exactModel, extractor, decode(fields) {
+  // Транспорт связывает q и slug с полным запросом, декодер проверяет исходное обозначение
+  const result = await io.readPage<Listing>({ source: "dns", operation: "search", url: url.href, exactModel: exactModel ? query.text : undefined, extractor, decode(fields) {
     if (!object(fields)) return { ...base, reasons: ["layout_unknown"] };
     if (fields.status === "ok") {
       const offer = offerFrom(fields.offer, checkedAt);
-      if (!exactModel || !offer?.sku || fields.productId !== offer.productId || !identityMatches(fields, offer, { source: "dns", url: offer.url, city: query.city }) || checkSelection({ kind: query.selection!.kind, models: [exactModel] }, offer) !== "match") return { ...base, reasons: ["identity_mismatch"] };
+      if (!exactModel || !offer?.sku || fields.productId !== offer.productId || !identityMatches(fields, offer, { source: "dns", url: offer.url, city: query.city })) return { ...base, reasons: ["identity_mismatch"] };
+      const descriptive = query.alternatives?.kind === "descriptive";
+      const matches = descriptive ? classifyProduct(query, offer).kind === "exact" : checkSelection({ kind: query.selection!.kind, models: [exactModel] }, offer) === "match";
+      if (!matches) return { ...base, reasons: ["identity_mismatch"] };
       if (offer.city !== query.city) return { ...base, status: "manual_check", reasons: ["city_mismatch"] };
       openedCard = offer;
       return { ...base, status: "candidates", offers: [offer] };
