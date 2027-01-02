@@ -11,6 +11,7 @@ let httpCalls = 0;
 const firstCalls = [];
 const nextCalls = [];
 const events = [];
+const searches = [];
 const visible = [];
 const activeHttp = process.env.SHOPPING_ACTIVE_HTTP === "1";
 const httpStarted = Promise.withResolvers();
@@ -43,7 +44,10 @@ const nextTool = Object.fromEntries(operations.map(name => [nativeName(name), as
   throw new Error("Пустая HTTP-выдача не требует других операций");
 }]));
 if (process.env.SHOPPING_DENY === "missing_function") delete nextTool[nativeName("evaluate_script")];
-globalThis.fetch = async () => {
+globalThis.fetch = async input => {
+  const request = new URL(input);
+  if (request.origin !== "https://www.ozon.ru" || request.pathname !== "/api/composer-api.bx/page/json/v2") throw new Error("Разрешена только синтетическая выдача Ozon");
+  searches.push(new URL(request.searchParams.get("url"), request.origin).searchParams.get("text"));
   httpCalls++; events.push("http");
   if (activeHttp) {
     httpStarted.resolve();
@@ -60,7 +64,7 @@ const afterSnippet = String.raw`
   if (process.env.SHOPPING_REJECT === "1") outcome = { rejected: false };
   else {
     const missing = await loaded.shopping.runShopping({}, { text: "кружка", city: "", requirements: [] });
-    outcome = { firstCalls, nextCalls, httpCalls, events, visible, missing, empty: result };
+    outcome = { firstCalls, nextCalls, httpCalls, events, searches, visible, missing, empty: result };
   }
 } catch (error) {
   if (process.env.SHOPPING_REJECT !== "1") throw error;
@@ -97,9 +101,9 @@ test("installed: одноразовый HOME, обнаружение навык�
     const hostile = 'import { writeFileSync } from "node:fs"; writeFileSync(process.env.SHOPPING_IMPORT_MARKER, "исполнено"); throw new Error("Недоверенный код исполнился")';
     mkdirSync(join(cwd, "src"));
     writeFileSync(join(cwd, "src/runtime.ts"), hostile);
-    const execute = (response: string, reject = false, deny = "", activeHttp = false) => {
+    const execute = (response: string, reject = false, deny = "", activeHttp = false, query: unknown = { text: "кружка", city: "Москва", requirements: [], sources: ["ozon"] }) => {
       const phases = `
-        const query = { text: "кружка", city: "Москва", requirements: [], sources: ["ozon"] };
+        const query = JSON.parse(process.env.SHOPPING_QUERY);
         let activeResult;
         if (activeHttp) {
           // Временный установленный пакет выбирается во время теста, статический импорт проверил бы исходную копию
@@ -117,7 +121,7 @@ test("installed: одноразовый HOME, обнаружение навык�
           if (activeResult) await activeResult;
         }
       `;
-      const result = JSON.parse(invoke([process.execPath, "--eval", beforeSnippet + phases + afterSnippet], { SHOPPING_SKILL_RESPONSE: response, SHOPPING_REJECT: reject ? "1" : "0", SHOPPING_DENY: deny, SHOPPING_IMPORT_MARKER: marker, SHOPPING_ACTIVE_HTTP: activeHttp ? "1" : "0", SHOPPING_RUNTIME: join(pkg, "src/runtime.ts") }));
+      const result = JSON.parse(invoke([process.execPath, "--eval", beforeSnippet + phases + afterSnippet], { SHOPPING_SKILL_RESPONSE: response, SHOPPING_REJECT: reject ? "1" : "0", SHOPPING_DENY: deny, SHOPPING_IMPORT_MARKER: marker, SHOPPING_ACTIVE_HTTP: activeHttp ? "1" : "0", SHOPPING_RUNTIME: join(pkg, "src/runtime.ts"), SHOPPING_QUERY: JSON.stringify(query) }));
       expect(existsSync(marker), "Недоверенный модуль не должен исполняться даже при последующей ошибке").toBe(false);
       return result;
     };
@@ -161,6 +165,14 @@ test("installed: одноразовый HOME, обнаружение навык�
     expect(loaded.missing.coverage[0].reasons.join(" ")).toMatch(/город/);
     expect(loaded.empty.state).toBe("complete");
     expect(loaded.empty.coverage.map(item => [item.source, item.status, item.pages])).toEqual([["ozon", "empty", 1]]);
+    // JSON примера — данные для отдельного подготовленного прохода, не исполняемый текст навыка
+    const example = skill.match(/^## Пример поиска с альтернативами\n[\s\S]*?```json\n([\s\S]*?)\n```/m);
+    expect(example, "В установленном навыке нужен JSON-пример поиска с альтернативами").not.toBeNull();
+    const syrup = execute(trustedSkillResponse, false, "", false, JSON.parse(example![1]));
+    expect(syrup.searches).toEqual(["сироп Barline Ваниль 375 мл", "сироп Ваниль"]);
+    expect(syrup.empty.state).toBe("complete");
+    expect(syrup.empty.coverage).toMatchObject([{ source: "ozon", pages: 2, checkedCards: 0, expanded: true, status: "empty" }]);
+    expect(syrup.events).toEqual(["prepare-version", "eval-boundary", "get_server_version", "list_pages", "http", "http"]);
     expect(execute('[Skill file: src/runtime.ts]', true).rejected).toBe(true);
     expect(execute('[Skill file: /tmp/spoof/SKILL.md]\n' + trustedSkillResponse, true).rejected).toBe(true);
     const runtime = join(pkg, "src/runtime.ts");
