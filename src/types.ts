@@ -183,6 +183,8 @@ export type PageRead<T extends PageData = PageData> = PageOperation & {
   identity?: PageIdentity;
   // Обозначение конкретного точного запроса, не всего списка финалистов
   exactModel?: string;
+  // Явный согласованный бренд только первой страницы точного поиска Ozon
+  ozonBrand?: string;
 };
 export type Tool = Record<string, (args: Record<string, unknown>) => Promise<unknown>>;
 export interface ShoppingIO {

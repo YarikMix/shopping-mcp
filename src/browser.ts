@@ -83,6 +83,111 @@ function modelInSlug(model: string, slug: string): boolean {
   return new RegExp(`(?:^|[-_])${pattern}(?=$|[-_](?!\\d))`, "i").test(slug);
 }
 
+type OzonReason = "credentials" | "fragment" | "duplicate_parameter" | "unexpected_path" | "text_missing" | "text_changed" |
+  "page_changed" | "unknown_parameter" | "required_flag" | "invalid_value" | "incompatible_parameters" | "card_changed";
+type OzonRoute = "search" | "category_one" | "category_two" | "product" | "other";
+type OzonArrival = { allowed: true } | { allowed: false; route: `search:${OzonRoute}` | `card:${OzonRoute}`; reason: OzonReason; parameters: string };
+
+function containsOzonBrand(text: string, brand: string | undefined): boolean {
+  if (!brand) return false;
+  const normalize = (value: string) => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
+  const needle = normalize(brand);
+  if (!needle) return false;
+  const haystack = normalize(text);
+  let offset = 0;
+  while ((offset = haystack.indexOf(needle, offset)) !== -1) {
+    if (!/[\p{L}\p{N}]$/u.test(haystack.slice(0, offset)) && !/^[\p{L}\p{N}]/u.test(haystack.slice(offset + needle.length))) return true;
+    offset++;
+  }
+  return false;
+}
+
+// Решение и безопасный профиль используют одни правила без отражения данных назначения
+function ozonArrival(input: PageRead, requested: URL, current: URL): OzonArrival {
+  if (current.href === requested.href) return { allowed: true };
+  const values = current.searchParams;
+  let route: OzonRoute = "other";
+  if (current.pathname === "/search/") route = "search";
+  else if (/^\/category\/[A-Za-z0-9_-]+\/$/.test(current.pathname)) route = "category_one";
+  else if (/^\/category\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/$/.test(current.pathname)) route = "category_two";
+  else if (/^\/product\/[A-Za-z0-9_-]*\d+\/$/.test(current.pathname)) route = "product";
+  const card = input.operation === "card";
+  const rules: Record<string, (value: string) => boolean> = card ? {
+    seller: value => value === requested.searchParams.get("seller"),
+    oos_search: value => value === "false",
+    sh: value => /^[A-Za-z0-9_-]{1,100}$/.test(value),
+  } : {
+    text: value => value === requested.searchParams.get("text"),
+    page: value => value === requested.searchParams.get("page"),
+    from_global: value => value === "true",
+    category_was_predicted: value => value === "true",
+    deny_category_prediction: value => value === "true",
+    brand_was_predicted: value => value === "true",
+    brand: value => /^[1-9]\d{0,14}$/.test(value),
+    __rr: value => value === "1",
+    abt_att: value => value === "1",
+  };
+  let unknown = false;
+  let duplicate = false;
+  const seen = new Set<string>();
+  for (const key of values.keys()) {
+    if (seen.has(key)) duplicate = true;
+    seen.add(key);
+    if (!Object.hasOwn(rules, key)) unknown = true;
+  }
+  const profile: string[] = [];
+  for (const [key, valid] of Object.entries(rules)) {
+    if (!values.has(key)) continue;
+    const entries = values.getAll(key);
+    profile.push(`${key}:${entries.length === 1 && valid(entries[0]) ? "valid" : "invalid"}`);
+  }
+  if (unknown) profile.push("unknown");
+  const fail = (reason: OzonReason): OzonArrival => ({ allowed: false, route: `${card ? "card" : "search"}:${route}`, reason, parameters: profile.join(",") || "none" });
+  if (current.username || current.password) return fail("credentials");
+  if (current.hash) return fail("fragment");
+  if (duplicate) return fail("duplicate_parameter");
+  if (unknown) return fail("unknown_parameter");
+  if (card) {
+    if (current.pathname !== requested.pathname) return fail("card_changed");
+    const sh = values.get("sh");
+    if (!sh || !rules.sh(sh)) return fail("invalid_value");
+    const clean = new URL(current.href);
+    clean.searchParams.delete("sh");
+    if (clean.href !== requested.href) return fail("card_changed");
+    return { allowed: true };
+  }
+  if (!["search", "category_one", "category_two"].includes(route) || requested.pathname !== "/search/") return fail("unexpected_path");
+  if (requested.searchParams.get("page") !== "1") return fail("page_changed");
+  if (!values.has("text")) return fail("text_missing");
+  if (!requested.searchParams.get("text") || !rules.text(values.get("text")!)) return fail("text_changed");
+  if (values.has("page") && !rules.page(values.get("page")!)) return fail("page_changed");
+  for (const [key, value] of values) if (!rules[key](value)) return fail("invalid_value");
+  const servicePair = (!values.has("__rr") && !values.has("abt_att")) || (values.has("__rr") && values.has("abt_att"));
+  let allowed: string[];
+  if (route === "search") {
+    if (values.has("brand") || values.has("brand_was_predicted") || values.has("deny_category_prediction")) {
+      if (!["from_global", "brand_was_predicted", "deny_category_prediction", "brand"].every(key => values.has(key))) return fail("required_flag");
+      if (!containsOzonBrand(requested.searchParams.get("text")!, input.ozonBrand)) return fail("incompatible_parameters");
+      allowed = ["text", "from_global", "brand_was_predicted", "deny_category_prediction", "brand"];
+    } else if (values.has("from_global")) {
+      allowed = ["text", "from_global", "__rr"];
+    } else {
+      if (!values.has("page")) return fail("required_flag");
+      if (!servicePair) return fail("incompatible_parameters");
+      allowed = ["text", "page", "__rr", "abt_att"];
+    }
+  } else {
+    if (!values.has("category_was_predicted") || !values.has("deny_category_prediction") || (route === "category_two" && !values.has("brand_was_predicted"))) return fail("required_flag");
+    allowed = ["text", "category_was_predicted", "deny_category_prediction"];
+    if (route === "category_two") {
+      if (!servicePair) return fail("incompatible_parameters");
+      allowed.push("brand_was_predicted", "__rr", "abt_att");
+    }
+  }
+  if ([...values.keys()].some(key => !allowed.includes(key))) return fail("incompatible_parameters");
+  return { allowed: true };
+}
+
 // Канонизация разрешена лишь до первого снимка и только для наблюдаемых маршрутов
 function firstArrival(input: PageRead, requested: URL, current: URL): boolean {
   if (current.href === requested.href) return true;
@@ -111,31 +216,6 @@ function firstArrival(input: PageRead, requested: URL, current: URL): boolean {
       if (!aliases.includes(key) && values.get(key) !== value) return false;
     }
     return [...values.keys()].every(key => requested.searchParams.has(key) || key === "nid" || key === "do-waremd5" || (key === "wareId" && requestedOffer !== undefined));
-  }
-  if (input.source === "ozon") {
-    if (input.operation === "card" && current.pathname === requested.pathname) {
-      const clean = new URL(current.href);
-      const sh = clean.searchParams.get("sh");
-      if (!sh || !/^[A-Za-z0-9_-]{1,100}$/.test(sh)) return false;
-      clean.searchParams.delete("sh");
-      return clean.href === requested.href;
-    }
-    if (input.operation === "search" && requested.pathname === "/search/" && requested.searchParams.get("page") === "1") {
-      const text = requested.searchParams.get("text");
-      if (!text || values.get("text") !== text) return false;
-      if (current.pathname === "/search/" && values.get("from_global") === "true") return exact({ text, from_global: "true", __rr: "1" });
-      if (/^\/category\/[A-Za-z0-9_-]+\/$/.test(current.pathname)) {
-        return values.get("category_was_predicted") === "true" && values.get("deny_category_prediction") === "true" &&
-          exact({ text, category_was_predicted: "true", deny_category_prediction: "true" });
-      }
-      const servicePair = (!values.has("__rr") && !values.has("abt_att")) || (values.get("__rr") === "1" && values.get("abt_att") === "1");
-      if (!servicePair) return false;
-      if (current.pathname === "/search/") {
-        return values.get("page") === "1" && exact({ text, page: "1", __rr: "1", abt_att: "1" });
-      }
-      const flags = { brand_was_predicted: "true", category_was_predicted: "true", deny_category_prediction: "true" };
-      return /^\/category\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/$/.test(current.pathname) && Object.entries(flags).every(([key, value]) => values.get(key) === value) && exact({ text, ...flags, __rr: "1", abt_att: "1" });
-    }
   }
   return false;
 }
@@ -270,6 +350,26 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
     const request = { ...input, identity: input.identity ? { ...input.identity } : undefined };
     let identity = request.identity;
     if (identity && identity.origin !== url.origin) reject("origin_changed", "origin_changed");
+    function arrivalAllowed(current: URL): boolean {
+      if (input.source !== "ozon") return firstArrival(input, url!, current);
+      const arrival = ozonArrival(input, url!, current);
+      if (arrival.allowed) return true;
+      diagnostics.push(
+        { field: "ozon_route", value: arrival.route },
+        { field: "ozon_reason", value: arrival.reason },
+        { field: "ozon_parameters", value: arrival.parameters },
+      );
+      return false;
+    }
+    let firstOzonHref: string | undefined;
+    function pinOzonBrand(current: URL) {
+      if (input.source !== "ozon" || input.operation !== "search") return;
+      if (current.searchParams.has("brand")) {
+        if (firstOzonHref !== undefined && current.href !== firstOzonHref) reject("uncertain_outcome", "href_changed");
+        acceptedHref = current.href;
+      }
+      firstOzonHref ??= current.href;
+    }
     function verify(pages: unknown[]) {
       if (!identity) reject("target_lost", "target_lost");
       const matches = pages.filter(page => object(page) && page.targetId === identity!.targetId);
@@ -280,7 +380,8 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
       let current: URL;
       try { current = new URL(page.url); } catch { return reject("origin_changed", "origin_changed"); }
       if (current.origin !== identity.origin) reject("origin_changed", "origin_changed");
-      if (acceptedHref ? current.href !== acceptedHref : !firstArrival(input, url!, current)) reject("uncertain_outcome", acceptedHref ? "href_changed" : "first_url_rejected");
+      if (acceptedHref ? current.href !== acceptedHref : !arrivalAllowed(current)) reject("uncertain_outcome", acceptedHref ? "href_changed" : "first_url_rejected");
+      pinOzonBrand(current);
       // Точный DNS-поиск фиксируется уже по первому наблюдению, до корня снимка
       if (input.source === "dns" && input.operation === "search" && input.exactModel !== undefined) acceptedHref = current.href;
       if (page.dialog !== undefined && page.dialog !== null) reject("uncertain_outcome", "dialog");
@@ -296,7 +397,8 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
       let snapshotUrl: URL;
       try { snapshotUrl = new URL(root.url); } catch { return reject("uncertain_outcome", "snapshot_url_mismatch"); }
       if (snapshotUrl.origin !== identity!.origin) reject("origin_changed", "origin_changed");
-      if (acceptedHref ? snapshotUrl.href !== acceptedHref : !firstArrival(input, url!, snapshotUrl)) reject("uncertain_outcome", "snapshot_url_mismatch");
+      if (acceptedHref ? snapshotUrl.href !== acceptedHref : !arrivalAllowed(snapshotUrl)) reject("uncertain_outcome", "snapshot_url_mismatch");
+      pinOzonBrand(snapshotUrl);
       if (documentId !== undefined && root.id !== documentId) reject("uncertain_outcome", "document_changed");
       documentId = root.id;
       acceptedHref = snapshotUrl.href;
