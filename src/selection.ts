@@ -312,6 +312,18 @@ export function validAlternatives(query: Query): boolean {
       if (!wider.length || wider.some(quantity => !sameQuantity(quantity, pack))) return false;
     }
   } else if (policy.allowPack) return false;
+  const variant = query.variantRequirements;
+  if (variant) {
+    const length = variant.lengthMm ? titleLength(policy.widerText) : null;
+    if (length && variant.lengthMm && (length.min < variant.lengthMm.min || length.max > variant.lengthMm.max)) return false;
+    if (variant.speedGbps !== undefined || variant.usb4 !== undefined) {
+      const usb = titleUsb(policy.widerText);
+      if (variant.speedGbps !== undefined && usb.speedGbps !== null && usb.speedGbps < variant.speedGbps) return false;
+      if (variant.usb4 !== undefined && usb.usb4 !== null && usb.usb4 !== variant.usb4) return false;
+    }
+    const connectors = variant.connectors ? titleConnectors(policy.widerText) : null;
+    if (connectors && variant.connectors && connectors.some((value, index) => value !== "usb_c" && value !== variant.connectors![index])) return false;
+  }
   return true;
 }
 function quantitiesInTitle(title: string): Quantity[] {
@@ -364,6 +376,14 @@ export function classifyProduct(query: Query, offer: Offer): ProductMatch {
   let complete = true;
   let positive = false;
   const allEvidence = [...offer.evidence, ...(offer.variantDetails?.evidence ?? [])];
+  // Количество отдельных бутылок не превращается в объём одной бутылки даже без указания в названии
+  for (const item of allEvidence) {
+    const field = normalized(item.field);
+    if (!/^(?:(?:количество|число)\s+(?:(?:предметов|единиц|товаров)\s+)?(?:в\s+(?:одной\s+)?упаковке|упаковок|бутылок|предметов|штук)(?:,?\s*шт\.?)?|pack count|number of items)$/u.test(field)) continue;
+    const count = /^(\d+)(?:[.,]0+)?(?:\s*(?:шт\.?|pcs))?$/u.exec(normalized(item.value));
+    if (!count) return result("unknown");
+    if (Number(count[1]) !== 1) return result("excluded");
+  }
   function property(field: string, wanted: string): "match" | "unknown" | "mismatch" {
     const values = allEvidence.filter(item => normalized(item.field) === normalized(field));
     const term = normalized(wanted);
@@ -378,9 +398,9 @@ export function classifyProduct(query: Query, offer: Offer): ProductMatch {
   if (category === "unknown") complete = false;
   const makers = allEvidence.filter(item => ["manufacturer", "производитель", "бренд", "brand"].includes(normalized(item.field))).map(item => item.value);
   if (offer.manufacturer) makers.push(offer.manufacturer);
-  // Только явно названная марка перед категорией, не отсутствие исходной марки
+  // Один токен перед категорией может задавать марку, многословный префикс может включать вкус или линию
   const beforeCategory = title.split(normalized(policy.category))[0].trim();
-  if (/^[a-z][a-z\d -]*$/u.test(beforeCategory) && phrase(title, policy.category)) makers.push(beforeCategory);
+  if (/^[a-z][a-z\d-]*$/u.test(beforeCategory) && phrase(title, policy.category)) makers.push(beforeCategory);
   if (phrase(title, policy.brand)) makers.push(policy.brand);
   const maker = makers[0];
   if (maker && makers.some(value => normalized(value) !== normalized(maker))) return result("excluded");

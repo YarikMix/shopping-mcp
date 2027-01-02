@@ -30,6 +30,12 @@ test("неверное описание не инициирует чтений",
     expect((await runShopping(b.tool, { ...syrup, alternatives: { ...syrup.alternatives!, ...patch } } as Query)).state).toBe("stopped");
   expect(b.events).toEqual([]);
 });
+test("конфликт длины расширенного запроса останавливает запуск до чтений", async () => {
+  const b = boundary();
+  const q: Query = { text: "кабель Acme AX100", city: "Москва", sources: ["ozon"], selection: { kind: "product", models: ["Acme AX100"] }, requirements: [], variantRequirements: { lengthMm: { min: 200, max: 250 } }, alternatives: { kind: "coded", brand: "Acme", category: "кабель", exactText: "кабель Acme AX100", widerText: "кабель Example BX200 50 см", allowPack: false, allowBrand: true, replacementModel: "Example BX200" } };
+  expect((await runShopping(b.tool, q)).state).toBe("stopped");
+  expect(b.events).toEqual([]);
+});
 type DnsDocument = { querySelector: (selector: string) => unknown; querySelectorAll: (selector: string) => unknown[] };
 type BrowserFixture = { tool: Tool; events: string[]; pages: Map<number, string>; clear: () => void };
 type DnsPayload = { productId: string; guid: string; offer: { url: string; title: string; productId: string; guid: string; model: string | null; sku: string | null; city: string } };

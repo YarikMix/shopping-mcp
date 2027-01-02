@@ -49,6 +49,24 @@ test("структурированное поле не скрывает сост
   for (const title of ["Barline Сироп Ваниль-карамель 375 мл", "Barline Сироп Ваниль 375 мл, 2 шт", "Barline Сироп Ваниль 375 мл, 2 бутылки"])
     expect(["unknown", "excluded"]).toContain(classifyProduct(syrup, offer("1", title, { evidence: [{ field: "Вкус", value: "Ваниль", url: "https://www.ozon.ru/product/synthetic-1/", checkedAt: "2027-01-02" }] })).kind);
 });
+test("количество бутылок только в evidence не становится другой фасовкой", () => {
+  const card = offer("1", "Barline Сироп Ваниль 1 л");
+  const count = (value: string) => ({ field: "Количество в упаковке, шт", value, url: card.url, checkedAt: card.checkedAt });
+  expect(classifyProduct(syrup, { ...card, evidence: [count("1")] }).kind).toBe("pack");
+  for (const value of ["2", "2 шт", "1–2", "несколько"]) {
+    const multi = { ...card, evidence: [count(value)] };
+    expect(["unknown", "excluded"]).toContain(classifyProduct(syrup, multi).kind);
+    expect(groupCandidates(syrup, [multi])).toMatchObject({ exact: [], pack: [], brand: [] });
+  }
+  expect(classifyProduct(syrup, { ...card, variantDetails: { lengthMm: null, speedGbps: null, usb4: null, connectors: null, evidence: [count("2")] } }).kind).toBe("excluded");
+});
+test("латинский вкус перед категорией не становится частью марки", () => {
+  const q: Query = { ...syrup, text: "сироп Barline Vanilla 375 мл", selection: { kind: "product", models: ["Barline Vanilla"] }, requirements: [{ field: "Вкус", value: "Vanilla" }, { field: "Объем, мл", value: "375" }], alternatives: { ...syrup.alternatives!, exactText: "сироп Barline Vanilla 375 мл", widerText: "сироп Vanilla" } };
+  expect(validAlternatives(q)).toBe(true);
+  for (const manufacturer of ["Barline", null])
+    expect(classifyProduct(q, offer("1", "Barline Vanilla Сироп 375 мл", { manufacturer })).kind).toBe("exact");
+  expect(classifyProduct(q, offer("1", "Barline Vanilla Сироп 375 мл", { manufacturer: "Rioba" })).kind).toBe("excluded");
+});
 test("извлекает однозначные признаки из структурированных полей без полного названия", () => {
   const card = offer("1", "Сироп", { manufacturer: "Barline", evidence: [{ field: "Вкус", value: "Ваниль", url: "https://www.ozon.ru/product/synthetic-1/", checkedAt: "2027-01-02" }, { field: "Объем, мл", value: "375", url: "https://www.ozon.ru/product/synthetic-1/", checkedAt: "2027-01-02" }] });
   expect(classifyProduct(syrup, card).kind).toBe("exact");
@@ -67,6 +85,12 @@ test("код требует конкретную замену другой ма�
   expect(classifyProduct({ ...coded, alternatives: { ...coded.alternatives!, replacementModel: undefined } }, card).kind).not.toBe("brand");
   expect(checkSelection({ kind: "product", models: ["Acme AX100"] }, offer("1", "Acme AX101 500 Вт"))).toBe("mismatch");
   expect(validAlternatives({ ...coded, alternatives: { ...coded.alternatives!, kind: "descriptive" } })).toBe(false);
+});
+test("расширенная строка не ослабляет обязательные технические свойства", () => {
+  for (const suffix of ["20 см", "0,25 м", "USB4 40 Gbps", "USB-C male - USB-C male 20 см"])
+    expect(validAlternatives({ ...coded, alternatives: { ...coded.alternatives!, widerText: `кабель Example BX200 ${suffix}` } })).toBe(true);
+  for (const suffix of ["50 см", "1 метр", "20–50 см", "USB3.2", "20 Gbps", "USB-C male - USB-C female 20 см"])
+    expect(validAlternatives({ ...coded, alternatives: { ...coded.alternatives!, widerText: `кабель Example BX200 ${suffix}` } })).toBe(false);
 });
 test("числовой артикул остаётся кодом, измерения не становятся моделью", () => {
   const numeric: Query = { ...coded, text: "кабель Acme 12345", selection: { kind: "product", models: ["Acme 12345"] }, alternatives: { ...coded.alternatives!, exactText: "кабель Acme 12345", replacementModel: "Example 67890", widerText: "кабель Example 67890" } };
