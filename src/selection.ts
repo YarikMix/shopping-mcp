@@ -266,6 +266,9 @@ function terms(value: unknown): value is string {
   const plain = value.normalize("NFKC");
   return /[\p{L}\p{N}]/u.test(plain) && !/[\p{Cc}\p{Cf}:/<>"`{}\\=|+*;!?&]/u.test(plain) && !/(?:\b(?:or|and|not)\b|[\p{L}\p{N}]\.[\p{L}]|(?:^|\s)[-‐‑–—](?=[\p{L}\p{N}]))/iu.test(plain);
 }
+function immutableVariant(model: string, brand: string): string {
+  return normalized(model).replace(normalized(brand), "").trim();
+}
 function phrase(text: string, value: string): boolean {
   const escaped = normalized(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?:^|[^\\p{L}\\p{N}-])${escaped}(?=$|[^\\p{L}\\p{N}-])`, "u").test(text);
@@ -293,7 +296,7 @@ export function validAlternatives(query: Query): boolean {
   const coded = hasProductCode(model);
   if (policy.kind === "descriptive") {
     if (coded || policy.replacementModel !== undefined) return false;
-    const immutable = model.replace(normalized(policy.brand), "").trim();
+    const immutable = immutableVariant(model, policy.brand);
     if (immutable.split(/\s+/u).some(word => word && (!phrase(normalized(policy.exactText), word) || !phrase(normalized(policy.widerText), word)))) return false;
   }
   if (policy.kind === "coded" && (!coded || policy.allowPack || policy.pack !== undefined || !contains(normalized(policy.exactText), model))) return false;
@@ -429,7 +432,7 @@ export function classifyProduct(query: Query, offer: Offer): ProductMatch {
   const model = query.selection!.models[0];
   if (policy.kind === "descriptive") {
     if (hasProductCode(title) || (offer.model && hasProductCode(offer.model))) return result("excluded");
-    const immutable = normalized(model).replace(normalized(policy.brand), "").trim();
+    const immutable = immutableVariant(model, policy.brand);
     if (offer.model && ![normalized(model), immutable].includes(normalized(offer.model))) return result("excluded");
     // Одно совпавшее слово не доказывает полный вкус или линию при лишних признаках
     const structuredImmutable = normalized(offer.model ?? "") === immutable || query.requirements.some(requirement =>
@@ -508,11 +511,26 @@ export function classifyProduct(query: Query, offer: Offer): ProductMatch {
   if (!policy.allowBrand || !maker || (policy.pack && (!quantity || !sameQuantity(quantity, policy.pack)))) return result("excluded");
   return { kind: "brand", requested: policy.brand, actual: maker, quantity, evidence };
 }
-export function groupCandidates(query: Query, offers: readonly Offer[]): { exact: Offer[]; pack: Offer[]; brand: Offer[]; reasons: string[] } {
+function hasVariantEvidence(query: Query, offer: Offer, immutable: string): boolean {
+  const title = normalized(offer.title).split(compatibilityMarker)[0];
+  const aliases = flavors.find(words => words.includes(immutable)) ?? [immutable];
+  if (aliases.some(value => phrase(title, value))) return true;
+  const model = normalized(offer.model ?? "");
+  if (model === immutable || model === normalized(query.selection!.models[0])) return true;
+  return query.requirements.some(requirement => {
+    if (normalized(requirement.value) !== immutable) return false;
+    const checked = checkRequirement(requirement, offer);
+    return !checked.unknown && !checked.mismatch;
+  });
+}
+export function groupCandidates(query: Query, offers: readonly Offer[]): { exact: Offer[]; pack: Offer[]; brand: Offer[]; deferred: Offer[]; reasons: string[] } {
   const exact: Offer[] = [];
   const partial: Offer[] = [];
   const pack: Offer[] = [];
   const brand: Offer[] = [];
+  const deferred: Offer[] = [];
+  const model = query.selection?.models[0];
+  const immutable = query.alternatives?.kind === "descriptive" && model ? immutableVariant(model, query.alternatives.brand) : "";
   let excluded = 0;
   for (const offer of offers) {
     const match = classifyProduct(query, offer);
@@ -520,11 +538,13 @@ export function groupCandidates(query: Query, offers: readonly Offer[]): { exact
     else if (match.kind === "pack") pack.push(offer);
     else if (match.kind === "brand") brand.push(offer);
     else if (match.kind === "unknown" && query.alternatives?.kind === "coded" && query.alternatives.allowBrand && match.evidence.some(item => item.field === "model" && item.value === query.alternatives!.replacementModel)) brand.push(offer);
-    else if (match.kind === "unknown" && match.evidence.some(item => item.field === "brand" && normalized(item.value) === normalized(query.alternatives?.brand ?? ""))) partial.push(offer);
-    else excluded++;
+    else if (match.kind === "unknown" && match.evidence.some(item => item.field === "brand" && normalized(item.value) === normalized(query.alternatives?.brand ?? ""))) {
+      if (immutable && !hasVariantEvidence(query, offer, immutable)) deferred.push(offer);
+      else partial.push(offer);
+    } else excluded++;
   }
   exact.push(...partial);
-  return { exact, pack, brand, reasons: excluded ? [`Исключено без доказательств допустимого товара: ${excluded}`] : [] };
+  return { exact, pack, brand, deferred, reasons: excluded ? [`Исключено без доказательств допустимого товара: ${excluded}`] : [] };
 }
 
 export function selectCandidates(query: Query, offers: readonly Offer[]): { candidates: Offer[]; reasons: string[] } {

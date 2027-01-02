@@ -20,8 +20,40 @@ test("явный другой вкус не занимает точную оче
   expect(classifyProduct(syrup, other).kind).toBe("excluded");
   expect(classifyProduct(syrup, offer("4", "Barline Сироп Ваниль Карамель 375 мл")).kind).toBe("excluded");
   expect(classifyProduct(syrup, offer("5", "Barline Сироп Ваниль (Vanilla) 375 мл")).kind).toBe("exact");
-  expect(groupCandidates(syrup, [other, generic, exact]).exact).toEqual([exact, generic]);
+  const partial = offer("partial", "Barline Сироп Ваниль");
+  expect(groupCandidates(syrup, [generic, other, partial, exact])).toMatchObject({ exact: [exact, partial], deferred: [generic] });
   expect(classifyProduct(syrup, { ...generic, evidence: [{ field: "Вкус", value: "Ваниль", url: generic.url, checkedAt: generic.checkedAt }] }).kind).toBe("exact");
+});
+test("признак очереди сохраняет неизвестный вердикт и границы варианта", () => {
+  const evidence = (field: string, value: string) => ({ field, value, url: "https://www.ozon.ru/product/synthetic-1/", checkedAt: "2027-01-02" });
+  const cards = [
+    offer("title", "Barline Сироп Ваниль премиальный"),
+    offer("alias", "Barline Сироп Vanilla"),
+    offer("model", "Barline Сироп премиальный", { model: "Ваниль" }),
+    offer("full-model", "Barline Сироп премиальный", { model: "Barline Ваниль" }),
+    offer("field", "Barline Сироп премиальный", { evidence: [evidence("Вкус", "Ваниль")] }),
+    offer("details", "Barline Сироп премиальный", { variantDetails: { lengthMm: null, speedGbps: null, usb4: null, connectors: null, evidence: [evidence("Вкус", "Ваниль")] } }),
+  ];
+  for (const card of cards) expect(classifyProduct(syrup, card).kind).toBe("unknown");
+  expect(groupCandidates(syrup, cards)).toMatchObject({ exact: cards, deferred: [] });
+  const compatible = offer("compatible", "Barline Сироп премиальный для Ваниль");
+  const suffix = offer("suffix", "Barline Сироп Ванильный");
+  expect(groupCandidates(syrup, [compatible, suffix])).toMatchObject({ exact: [], deferred: [compatible, suffix] });
+  for (const title of ["Barline Сироп без Ваниль", "Barline Сироп Ваниль или Карамель", "Barline Сироп ассорти Ваниль", "Barline Сироп Ваниль / Карамель"])
+    expect(groupCandidates(syrup, [offer("ambiguous", title)])).toMatchObject({ exact: [], deferred: [] });
+});
+test("целая многословная фраза нужна для ранней очереди", () => {
+  const q: Query = { ...syrup, text: "сироп Barline Солёная карамель 375 мл", selection: { kind: "product", models: ["Barline Солёная карамель"] }, requirements: [{ field: "Объем, мл", value: "375" }], alternatives: { ...syrup.alternatives!, exactText: "сироп Barline Солёная карамель 375 мл", widerText: "сироп Солёная карамель" } };
+  const full = offer("full", "Barline Сироп Солёная карамель");
+  const word = offer("word", "Barline Сироп карамель");
+  const compatible = offer("compatible", "Barline Сироп для Солёная карамель");
+  expect(groupCandidates(q, [word, compatible, full])).toMatchObject({ exact: [full], deferred: [word, compatible] });
+});
+test("описание без неизменяемого варианта не получает отложенную очередь", () => {
+  const q: Query = { ...syrup, text: "сироп Barline 375 мл", selection: { kind: "product", models: ["Barline"] }, requirements: [{ field: "Объем, мл", value: "375" }], alternatives: { ...syrup.alternatives!, exactText: "сироп Barline 375 мл", widerText: "сироп" } };
+  const card = offer("partial", "Barline премиальный");
+  expect(classifyProduct(q, card).kind).toBe("unknown");
+  expect(groupCandidates(q, [card])).toMatchObject({ exact: [card], deferred: [] });
 });
 test("не требует дублировать доказанные поля идентичности в названии и evidence", () => {
   const card = offer("123", "Barline Сироп Ваниль 375 мл");

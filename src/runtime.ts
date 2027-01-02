@@ -247,7 +247,7 @@ async function collectAlternatives(session: Session, io: ShoppingIO, query: Quer
   const topAvailable = () => session.offers.some(item => item.alternative?.kind === (policy.allowPack ? "pack" : "brand") && item.status === "confirmed" && item.offer.inStock === true && item.offer.orderable === true);
   function limit(state: SearchState, reason: string) {
     state.coverage.limited = true;
-    state.coverage.reasons.push(reason);
+    if (!state.coverage.reasons.includes(reason)) state.coverage.reasons.push(reason);
   }
   async function search(state: SearchState, expanded: boolean) {
     const { coverage } = state;
@@ -291,7 +291,7 @@ async function collectAlternatives(session: Session, io: ShoppingIO, query: Quer
     coverage.reasons.push(...state.groups.reasons);
     if (coverage.pages === 2 && listing.hasNextPage) limit(state, "Следующая страница выдачи не проверена из-за общего лимита страниц");
   }
-  async function cards(state: SearchState, phase: "exact" | "pack" | "brand") {
+  async function cards(state: SearchState, phase: "exact" | "pack" | "brand" | "deferred") {
     if (state.failed || stopped()) return;
     session.source = state.coverage.source;
     // Автоматически открытую DNS-карточку сохраняем независимо от её новой классификации
@@ -346,6 +346,13 @@ async function collectAlternatives(session: Session, io: ShoppingIO, query: Quer
         if (stopped()) return;
         if (failed || exactAvailable()) break;
       }
+      if (failed || exactAvailable()) break;
+    }
+  }
+  if (!failed && !exactAvailable()) {
+    for (const state of states) {
+      await cards(state, "deferred");
+      if (stopped()) return;
       if (failed || exactAvailable()) break;
     }
   }
