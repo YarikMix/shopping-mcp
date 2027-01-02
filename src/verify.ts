@@ -1,6 +1,7 @@
 import type { Connector, Evidence, Offer, Query, RegistryProof, VerifiedOffer } from "./types.ts";
 import { readAddress } from "./http.ts";
-import { checkRequirement, checkSelection, parseLengthMm } from "./selection.ts";
+import { checkRequirement, checkSelection, classifyProduct, parseLengthMm } from "./selection.ts";
+import { sameOffer } from "./compare.ts";
 
 const normalized = (value: string) => value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
 function connector(value: string): Connector | null {
@@ -162,4 +163,53 @@ export function verify(query: Query, listing: Offer, card: Offer, proof: Registr
   if (rejected) status = "rejected";
   else if (reasons.length) status = "insufficient_data";
   return { offer: card, status, reasons, proof, priceChanged: listing.priceKopecks !== card.priceKopecks };
+}
+
+export function verifyProduct(query: Query, listing: Offer, card: Offer, proof: RegistryProof | null): VerifiedOffer {
+  if (!query.alternatives) return verify(query, listing, card, proof);
+  card = withVariantDetails({
+    ...card,
+    evidence: card.evidence.filter(item => item.url === card.url && !!item.checkedAt),
+    ...(card.variantDetails ? { variantDetails: { ...card.variantDetails, evidence: card.variantDetails.evidence.filter(item => item.url === card.url && !!item.checkedAt) } } : {}),
+  });
+  const match = classifyProduct(query, card);
+  const policy = query.alternatives;
+  const proven = match.kind === "exact" || match.kind === "pack" || match.kind === "brand";
+  let checkedQuery = query;
+  if (proven) {
+    // Классификация уже доказала количество и свойства самого товара, код остаётся строгим
+    let selection: Query["selection"];
+    if (policy.kind === "coded") {
+      const model = match.kind === "brand" ? policy.replacementModel! : query.selection!.models[0];
+      selection = { kind: "product", models: [model] };
+    }
+    checkedQuery = {
+      ...query,
+      url: undefined,
+      text: query.text!,
+      selection,
+      requirements: query.requirements.filter(item => !policy.pack || normalized(item.field) !== normalized(policy.pack.field)),
+    };
+    card = { ...card, evidence: [...card.evidence, ...match.evidence] };
+  }
+  const result = verify(checkedQuery, listing, card, proof);
+  const identity = sameOffer(listing, card);
+  if (identity === false || listing.url !== card.url) {
+    result.status = "rejected";
+    result.reasons.push("Не подходит: изменилась идентичность предложения");
+  } else if (identity === null) {
+    if (result.status === "confirmed") result.status = "insufficient_data";
+    result.reasons.push("Не подтверждено: полная идентичность предложения");
+  }
+  if (!proven) {
+    if (match.kind === "excluded") result.status = "rejected";
+    else if (result.status === "confirmed") result.status = "insufficient_data";
+    result.reasons.push("Не подтверждено: допустимый товар по данным карточки");
+    return result;
+  }
+  if (match.quantity) result.quantity = match.quantity;
+  if (match.kind === "pack" || match.kind === "brand") {
+    result.alternative = { kind: match.kind, requested: match.requested, actual: match.actual, evidence: match.evidence };
+  }
+  return result;
 }

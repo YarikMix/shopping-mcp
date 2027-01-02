@@ -198,6 +198,9 @@ export interface VerifiedOffer {
   proof: RegistryProof | null;
   dnsDetails?: DnsDetails;
   priceChanged: boolean;
+  alternative?: { kind: "pack" | "brand"; requested: string; actual: string; evidence: Evidence[] };
+  quantity?: { value: number; unit: "ml" | "g" };
+  unitPrice?: { unit: "l" | "kg"; kopecks: number | null; conditionalKopecks: number | null };
 }
 export interface Comparison {
   offers: VerifiedOffer[];
@@ -205,6 +208,7 @@ export interface Comparison {
   lowestPrice: VerifiedOffer[];
   lowestTotal: VerifiedOffer[];
   totalComparable: boolean;
+  alternatives?: VerifiedOffer[];
 }
 export type SourceCoverage = {
   source: Source;

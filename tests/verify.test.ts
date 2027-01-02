@@ -7,7 +7,7 @@ expect(await Bun.file(new URL("../src/verify.ts", import.meta.url)).exists(), "�
 expect(await Bun.file(new URL("../src/registry.ts", import.meta.url)).exists(), "Нужен модуль реестров").toBe(true);
 const verifyModule = await import("../src/verify.ts");
 const registryModule = await import("../src/registry.ts");
-const { verify } = verifyModule;
+const { verify, verifyProduct } = verifyModule;
 const { lookupCertification } = registryModule;
 const offer = (patch: Partial<Offer> = {}): Offer => ({ source: "ozon", url: "https://www.ozon.ru/product/cable-123/", title: "Acme C20", productId: "123", sku: "123", model: "C20", manufacturer: "Acme", article: "C20", variant: "20 cm", sellerId: "s", offerId: "o", city: "Москва", priceKopecks: 10000, conditionalPrice: null, feeKopecks: 0, inStock: true, orderable: true, checkedAt: "2027-01-01T00:00:00Z", evidence: [], variantDetails: { lengthMm: 200, speedGbps: 40, connectors: ["usb_c_male", "usb_c_male"], usb4: true, evidence: [] }, ...patch });
 const query: Query = { text: "кабель", city: "Москва", requirements: [], variantRequirements: { lengthMm: { min: 200, max: 250 }, speedGbps: 40, usb4: true, connectors: ["usb_c_male", "usb_c_male"], certification: "either" } };
@@ -405,4 +405,78 @@ for (const status of ["paused", "stopped"] as const) test(`Intel немедле�
 });
 test("недоверенная модель не становится кодом или произвольным URL", async () => {
   expect((await lookupCertification(offer({ model: "');fetch('https://evil.invalid')//" }), ioFor())).status).toBe("unavailable");
+});
+
+const syrup: Query = {
+  text: "сироп Barline Ваниль 375 мл", city: "Москва",
+  selection: { kind: "product", models: ["Barline Ваниль"] },
+  requirements: [{ field: "вкус", value: "Ваниль" }, { field: "объем", value: "375 мл" }],
+  alternatives: { brand: "Barline", category: "сироп", exactText: "сироп Barline Ваниль 375 мл", widerText: "сироп Ваниль", kind: "descriptive", pack: { field: "объем", value: 375, unit: "ml" }, allowPack: true, allowBrand: true },
+};
+const syrupCard = (patch: Partial<Offer> = {}) => offer({ title: "Barline Сироп Ваниль (Vanilla) 1л", manufacturer: "Barline", model: null, article: null, variant: "1 л", variantDetails: undefined, ...patch });
+
+test("неизвестный город оставляет только наблюдение о доказанной фасовке", () => {
+  const listing = syrupCard();
+  const observed = verifyProduct(syrup, listing, { ...listing, city: null }, null);
+  expect(observed).toMatchObject({ status: "insufficient_data", alternative: { kind: "pack", requested: "375 ml", actual: "1000 ml" }, quantity: { value: 1000, unit: "ml" } });
+  expect(observed.reasons.join(" ")).toContain("город");
+  expect(observed.alternative?.evidence).toContainEqual({ field: "объем", value: "1000 ml", url: listing.url, checkedAt: listing.checkedAt });
+});
+
+test("явная смена идентичности исключает замену, отсутствие оставляет наблюдение", () => {
+  const listing = syrupCard();
+  for (const patch of [{ sellerId: "other" }, { sku: "other" }, { productId: "other" }, { variant: "other" }, { url: "https://www.ozon.ru/product/other-456/" }, { source: "dns" as const }]) {
+    expect(verifyProduct(syrup, listing, { ...listing, ...patch }, null).status).toBe("rejected");
+  }
+  for (const patch of [{ sellerId: null }, { sku: null, productId: null }, { variant: null }]) {
+    const card = syrupCard(patch);
+    expect(verifyProduct(syrup, card, card, null)).toMatchObject({ status: "insufficient_data", alternative: { kind: "pack" } });
+  }
+});
+
+test("доказанный точный описательный товар не зависит от порядка слов и записи единиц", () => {
+  const card = syrupCard({ title: "Barline Сироп Ваниль (Vanilla) 0,375 л", variant: "375 мл" });
+  const before = structuredClone(syrup);
+  const exact = verifyProduct(syrup, card, card, null);
+  expect(exact.status).toBe("confirmed");
+  expect(exact.alternative).toBeUndefined();
+  expect(exact.quantity).toEqual({ value: 375, unit: "ml" });
+  expect(syrup).toEqual(before);
+  expect(verify(syrup, card, card, null).status).not.toBe("confirmed");
+});
+
+test("классификация карточки не наследует фасовку и бренд из выдачи", () => {
+  const listing = syrupCard();
+  for (const patch of [{ title: "Rioba Сироп Ваниль 1 л", manufacturer: "Rioba" }, { title: "Barline Сироп Карамель 1 л" }, { title: "Rioba Сироп Ваниль 375 мл", manufacturer: "Barline" }]) {
+    const result = verifyProduct(syrup, listing, syrupCard(patch), null);
+    expect(result.status).not.toBe("confirmed");
+    expect(result.alternative).toBeUndefined();
+  }
+  for (const patch of [{ city: "Казань" }, { inStock: false }, { orderable: false }]) {
+    const card = syrupCard(patch);
+    expect(verifyProduct(syrup, card, card, null).status).toBe("rejected");
+  }
+});
+
+test("доказательства чужой карточки или без времени не подтверждают свойства замены", () => {
+  for (const evidence of [
+    [{ field: "вкус", value: "Ваниль", url: "https://www.ozon.ru/product/other-456/", checkedAt: offer().checkedAt }],
+    [{ field: "вкус", value: "Ваниль", url: offer().url, checkedAt: "" }],
+  ]) {
+    const card = syrupCard({ title: "Barline Сироп 1 л", evidence });
+    expect(verifyProduct(syrup, card, card, null).status).not.toBe("confirmed");
+    expect(verifyProduct(syrup, card, card, null).alternative).toBeUndefined();
+  }
+});
+
+test("техническая замена проверяет свой код, сертификат и разъёмы", () => {
+  const technical: Query = { ...query, text: "Acme C20 кабель", selection: { kind: "product", models: ["Acme C20"] }, alternatives: { brand: "Acme", category: "кабель", exactText: "Acme C20 кабель", widerText: "кабель", kind: "coded", allowPack: false, allowBrand: true, replacementModel: "Other D20" } };
+  const card = offer({ manufacturer: "Other", model: "D20", article: "D20", title: "Other D20 кабель" });
+  const ownProof = proof({ manufacturer: "Other", model: "D20", article: "D20" });
+  expect(verifyProduct(technical, card, card, ownProof)).toMatchObject({ status: "confirmed", alternative: { kind: "brand" } });
+  expect(verifyProduct(technical, card, card, proof()).status).not.toBe("confirmed");
+  for (const patch of [{ model: "D21", title: "Other D21 кабель" }, { variantDetails: { ...card.variantDetails!, connectors: null } }]) {
+    const changed = { ...card, ...patch };
+    expect(verifyProduct(technical, changed, changed, ownProof).status).not.toBe("confirmed");
+  }
 });

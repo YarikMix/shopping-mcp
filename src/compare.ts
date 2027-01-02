@@ -31,13 +31,34 @@ function cheapest(offers: VerifiedOffer[], total: boolean): VerifiedOffer[] {
 }
 
 export function compare(offers: VerifiedOffer[]): Comparison {
-  const available = offers.filter(item => item.status === "confirmed" && item.offer.inStock === true && item.offer.orderable === true);
+  const available = offers.filter(item => !item.alternative && item.status === "confirmed" && item.offer.inStock === true && item.offer.orderable === true);
   const totalComparable = available.length > 0 && available.every(item => item.offer.priceKopecks !== null && item.offer.feeKopecks !== null);
+  const alternatives: VerifiedOffer[] = [];
+  if (!available.length) {
+    for (const kind of ["pack", "brand"] as const) {
+      for (const status of ["confirmed", "insufficient_data"] as const) {
+        for (const item of offers) {
+          if (item.alternative?.kind !== kind || item.status !== status || item.offer.inStock === false || item.offer.orderable === false) continue;
+          if (!item.quantity) { alternatives.push(item); continue; }
+          const { value, unit } = item.quantity;
+          alternatives.push({
+            ...item,
+            unitPrice: {
+              unit: unit === "ml" ? "l" : "kg",
+              kopecks: item.offer.priceKopecks === null ? null : Math.round(item.offer.priceKopecks * 1000 / value),
+              conditionalKopecks: item.offer.conditionalPrice === null ? null : Math.round(item.offer.conditionalPrice.kopecks * 1000 / value),
+            },
+          });
+        }
+      }
+    }
+  }
   return {
     offers,
     available,
     lowestPrice: cheapest(available, false),
     lowestTotal: totalComparable ? cheapest(available, true) : [],
     totalComparable,
+    ...(alternatives.length ? { alternatives } : {}),
   };
 }
