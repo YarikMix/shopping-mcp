@@ -1,4 +1,5 @@
 import { readAddress } from "../http.ts";
+import { checkSelection } from "../selection.ts";
 import type { CardResult, DnsDetails, Evidence, Listing, Offer, OfferRef, Query, ShoppingIO } from "../types.ts";
 
 // Общая статическая проверка встраивается без данных страницы или пользователя
@@ -389,15 +390,32 @@ export async function searchDns(query: Query, page: number, io: ShoppingIO): Pro
   const url = new URL("https://www.dns-shop.ru/search/");
   url.searchParams.set("q", query.text); url.searchParams.set("p", String(page));
   if (!readAddress({ source: "dns", operation: "search", url: url.href })) return { ...base, reasons: ["invalid_search"] };
-  const result = await io.readPage<Listing>({ source: "dns", operation: "search", url: url.href, extractor, decode(fields) {
+  const exactModel = page === 1 ? query.selection?.models.find(model => model === query.text) : undefined;
+  let openedCard: Offer | undefined;
+  const result = await io.readPage<Listing>({ source: "dns", operation: "search", url: url.href, exactModel, extractor, decode(fields) {
     if (!object(fields)) return { ...base, reasons: ["layout_unknown"] };
+    if (fields.status === "ok") {
+      const offer = offerFrom(fields.offer, checkedAt);
+      if (!exactModel || !offer?.sku || fields.productId !== offer.productId || !identityMatches(fields, offer, { source: "dns", url: offer.url, city: query.city }) || checkSelection({ kind: query.selection!.kind, models: [exactModel] }, offer) !== "match") return { ...base, reasons: ["identity_mismatch"] };
+      if (offer.city !== query.city) return { ...base, status: "manual_check", reasons: ["city_mismatch"] };
+      openedCard = offer;
+      return { ...base, status: "candidates", offers: [offer] };
+    }
     if (fields.status === "empty") return { ...base, status: "empty" };
     const offers = Array.isArray(fields.offers) ? fields.offers.map(item => offerFrom(item, checkedAt)).filter((item): item is Offer => item !== null) : [];
     if (fields.status !== "candidates" || !offers.length) return { ...base, reasons: ["layout_unknown"] };
     const matchedCity = offers.every(offer => offer.city === query.city);
     return { ...base, offers, status: matchedCity ? "candidates" : "manual_check", hasNextPage: page < 2 && fields.hasNextPage === true, reasons: matchedCity ? [] : ["city_mismatch"] };
   } });
-  if (result.status === "ok") return result.data;
+  if (result.status === "ok") {
+    const arrivedCard = result.url && readAddress({ source: "dns", operation: "card", url: result.url });
+    if (openedCard) {
+      if (!arrivedCard || arrivedCard.href !== openedCard.url) return { ...base, reasons: ["identity_mismatch"] };
+      return { ...result.data, openedCard: result.data.offers[0] };
+    }
+    if (arrivedCard && result.data.status !== "manual_check") return { ...base, reasons: result.data.reasons.length ? result.data.reasons : ["identity_mismatch"] };
+    return result.data;
+  }
   if (result.status === "paused") return { ...base, status: "blocked", paused: result.paused, reasons: [result.paused.reason] };
   if (result.status === "stopped") return { ...base, status: "blocked", stopped: { reason: result.reason, evidence: result.evidence }, reasons: [result.reason] };
   return { ...base, status: result.status, reasons: [result.reason] };

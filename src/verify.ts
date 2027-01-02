@@ -1,13 +1,8 @@
 import type { Connector, Evidence, Offer, Query, RegistryProof, VerifiedOffer } from "./types.ts";
 import { readAddress } from "./http.ts";
+import { checkRequirement, checkSelection, parseLengthMm } from "./selection.ts";
 
 const normalized = (value: string) => value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
-function length(value: string): number | null {
-  const match = normalized(value).match(/^(\d+(?:[.,]\d+)?)\s*(mm|мм|cm|см|m|м)$/);
-  if (!match) return null;
-  const scale: Record<string, number> = { mm: 1, "мм": 1, cm: 10, "см": 10, m: 1000, "м": 1000 };
-  return Number(match[1].replace(",", ".")) * scale[match[2]];
-}
 function connector(value: string): Connector | null {
   const text = normalized(value).replace(/[()]/g, "");
   if (text === "usb_c_male" || text === "usb_c_female" || text === "other") return text;
@@ -38,8 +33,8 @@ export function withVariantDetails(offer: Offer): Offer {
       if (field === "lengthmm" && /^\d+(?:[.,]\d+)?$/.test(value)) lengths.push(Number(value.replace(",", ".")));
       else if (field === "variant") {
         const matches = [...value.matchAll(/(?:^|[\s,;:])(\d+(?:[.,]\d+)?\s*(?:mm|мм|cm|см|m|м))(?=$|[\s,;])/gu)];
-        for (const match of matches) lengths.push(length(match[1]));
-      } else lengths.push(length(value));
+        for (const match of matches) lengths.push(parseLengthMm(match[1]));
+      } else lengths.push(parseLengthMm(value));
     } else if (["speedgbps", "скорость передачи данных", "скорость передачи", "пропускная способность"].includes(field)) {
       const speed = item.value.trim().match(/^(\d+(?:[.,]\d+)?)\s*(Gbps|Gbit\/s|Гбит\/с|гбит\/с|Mbps|Mbit\/s|Мбит\/с|мбит\/с)$/);
       if (speed) {
@@ -102,6 +97,11 @@ export function verify(query: Query, listing: Offer, card: Offer, proof: Registr
   let rejected = false;
   const unknown = (field: string) => { reasons.push(`Не подтверждено: ${field}`); };
   const mismatch = (field: string) => { rejected = true; reasons.push(`Не подходит: ${field}`); };
+  if (query.selection) {
+    const selected = checkSelection(query.selection, card);
+    if (selected === "mismatch") mismatch("модель или тип товара");
+    else if (selected === "unknown") unknown("модель или тип товара");
+  }
   for (const field of ["source", "url", "productId", "sku", "sellerId", "offerId", "variant", "article", "model", "manufacturer"] as const) {
     if (listing[field] !== null && listing[field] !== card[field]) unknown(`изменилась идентичность ${field}`);
   }
@@ -111,19 +111,10 @@ export function verify(query: Query, listing: Offer, card: Offer, proof: Registr
     if (card[field] === null) unknown(field);
     else if (!card[field]) mismatch(field);
   }
-  const evidence = [...card.evidence, ...(card.variantDetails?.evidence ?? [])];
-  const identity: Record<string, string | null> = { model: card.model, manufacturer: card.manufacturer, article: card.article, sku: card.sku, variant: card.variant, city: card.city };
   for (const requirement of query.requirements) {
-    const field = normalized(requirement.field);
-    const values = evidence.filter(item => normalized(item.field) === field).map(item => item.value);
-    if (Object.hasOwn(identity, field) && identity[field] !== null) values.push(identity[field]!);
-    const wantedLength = ["length", "длина"].includes(field) ? length(requirement.value) : null;
-    if (!values.length) unknown(requirement.field);
-    else if (wantedLength !== null) {
-      const lengths = values.map(length);
-      if (lengths.some(value => value === null)) unknown(requirement.field);
-      if (lengths.some(value => value !== null && value !== wantedLength)) mismatch(requirement.field);
-    } else if (!values.every(value => normalized(value) === normalized(requirement.value))) mismatch(requirement.field);
+    const checked = checkRequirement(requirement, card);
+    if (checked.unknown) unknown(requirement.field);
+    if (checked.mismatch) mismatch(requirement.field);
   }
   const requested = query.variantRequirements;
   if (requested) {

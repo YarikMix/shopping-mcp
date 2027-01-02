@@ -17,11 +17,14 @@ afterEach(() => {
 });
 const query: Query = { text: "кабель", city: "Москва", requirements: [] };
 const direct: Query = { url: "https://www.ozon.ru/product/cable-123/", city: "Москва", requirements: [], variantRequirements: { lengthMm: { min: 200, max: 250 }, speedGbps: 40, usb4: true, connectors: ["usb_c_male", "usb_c_male"], certification: "usb_if" } };
-function dnsDocument() {
-  const guid = "12345678-abcd-1234-9876-0000000d5820";
+type DnsDocument = { querySelector: (selector: string) => unknown; querySelectorAll: (selector: string) => unknown[] };
+type BrowserFixture = { tool: Tool; events: string[]; pages: Map<number, string>; clear: () => void };
+type DnsPayload = { productId: string; guid: string; offer: { url: string; title: string; productId: string; guid: string; model: string | null; sku: string | null; city: string } };
+function dnsDocument(options: { title?: string; model?: string; city?: string; sku?: string | null; guid?: string } = {}): DnsDocument {
+  const guid = options.guid ?? "12345678-abcd-1234-9876-0000000d5820";
   const cityId = "11111111-2222-3333-4444-555555555555";
   const node = (value: string) => ({ textContent: value, nodeType: 1, childNodes: [{ nodeType: 3, textContent: value }], matches: () => false, closest: () => null });
-  const specs = [["Вариант", "20 cm"], ["Артикул производителя", "C20"], ["Модель", "C20"], ["Производитель", "Acme"]].map(([field, value]) => ({ closest: () => null, querySelector: (selector: string) => node(selector.includes("spec-title") ? field : value) }));
+  const specs = [["Вариант", "20 cm"], ["Артикул производителя", options.model ?? "C20"], ["Модель", options.model ?? "C20"], ["Производитель", "Acme"], ["Длина", "20 cm"], ["Стандарт USB", "USB4"], ["Скорость передачи данных", "40 Gbps"], ["Разъем 1", "USB-C штекер"], ["Разъем 2", "USB-C штекер"]].map(([field, value]) => ({ closest: () => null, querySelector: (selector: string) => node(selector.includes("spec-title") ? field : value) }));
   const stock = node(JSON.stringify({ productId: guid, cityId, shops: [{ id: "a", title: "Магазин A", cityId, showcases: [{ productId: guid, count: 1 }] }], avail: { products: [{ productId: guid, branches: [{ branchId: "a", maxCount: 1, when: "now" }] }] }, data: { groups: [{ points: [{ label: "Неделя 1", priceNum: 900 }] }] } }));
   const root = {
     closest: () => null,
@@ -29,8 +32,8 @@ function dnsDocument() {
     querySelectorAll: (selector: string): unknown[] => {
       if (selector.includes("spec")) return specs;
       if (selector.startsWith("script")) return [stock];
-      if (selector.includes("title")) return [node("Кабель C20")];
-      if (selector.includes("code")) return [node("Код товара: 1234567")];
+      if (selector.includes("title")) return [node(options.title ?? "Кабель C20")];
+      if (selector.includes("code")) return options.sku === null ? [] : [node(`Код товара: ${options.sku ?? "1234567"}`)];
       if (selector.includes("price")) return [node("1000 ₽")];
       if (selector === ".available") return [node("В наличии")];
       if (selector === "button.buy-btn") return [{ ...node("Купить"), getClientRects: () => [{ width: 100, height: 20 }] }];
@@ -38,11 +41,16 @@ function dnsDocument() {
     },
   };
   return {
-    querySelector: (selector: string) => selector === '[data-city-name]' ? { getAttribute: (name: string) => name === "data-city-id" ? cityId : "Москва" } : null,
+    querySelector: (selector: string) => selector === '[data-city-name]' ? { getAttribute: (name: string) => name === "data-city-id" ? cityId : options.city ?? "Москва" } : null,
     querySelectorAll: (selector: string) => selector === '[data-product-card]' ? [root] : [],
   };
 }
-function boundary(options: { captcha?: boolean; city?: string; seller?: string | null; dnsCard?: boolean; pauseCard?: string; sku?: string; skuFromUrl?: boolean; unrecognizedCards?: readonly string[]; omit?: readonly string[]; speed?: string; jsonChallenge?: string; color?: boolean } = {}) {
+type SearchFixture = { items: { sku: string; title: string; seller?: string }[]; next?: boolean; mode?: "render" | "blocked" };
+type SearchPages = (text: string, page: number) => SearchFixture;
+function searchWidgets(fixture: SearchFixture, text: string, page = 1) {
+  return { "tileGridDesktop-1": { items: fixture.items.map(item => ({ sku: item.sku, sellerId: item.seller ?? "s", action: { link: `/product/cable-${item.sku}/` }, mainState: [{ type: "textAtom", textAtom: { text: item.title } }] })) }, "megaPaginator-1": { nextPage: fixture.next ? `/search/?text=${encodeURIComponent(text)}&page=${page + 1}` : null } };
+}
+function boundary(options: { captcha?: boolean; city?: string; seller?: string | null; dnsCard?: boolean; dnsPage?: (location: URL) => DnsDocument; pauseCard?: string; sku?: string; skuFromUrl?: boolean; unrecognizedCards?: readonly string[]; omit?: readonly string[]; speed?: string; jsonChallenge?: string; color?: boolean; cards?: Record<string, { title: string; model?: string; seller?: string }>; search?: SearchPages; landing?: (url: URL) => string } = {}) {
   const events: string[] = [];
   const pages = new Map<number, string>();
   let id = 0;
@@ -58,7 +66,7 @@ function boundary(options: { captcha?: boolean; city?: string; seller?: string |
       expect(args.ownership).toBe("mine");
       data.pages = [...pages].map(([id, url]) => ({ id, url, targetId: `t${id}`, ownership: { state: "self" } }));
     }
-    if (name === "new_page") { pages.set(++id, String(args.url)); data.createdPage = { id, targetId: `t${id}` }; events.push(String(args.url)); }
+    if (name === "new_page") { pages.set(++id, options.landing?.(new URL(String(args.url))) ?? String(args.url)); data.createdPage = { id, targetId: `t${id}` }; events.push(String(args.url)); }
     if (name === "take_snapshot") data.snapshot = { role: "RootWebArea", id: "doc", url: pages.get(Number(args.pageId)) };
     if (name === "close_page") pages.delete(Number(args.pageId));
     if (name === "evaluate_script") {
@@ -66,15 +74,18 @@ function boundary(options: { captcha?: boolean; city?: string; seller?: string |
       expect(args.args).toBeUndefined();
       expect(args.sourcePath).toBeUndefined();
       const location = new URL(pages.get(Number(args.pageId))!);
-      const properties = [["Цвет товара", options.color ? "Чёрный" : "Белый"], ["Модель", "C20"], ["Производитель", "Acme"], ["Артикул производителя", "C20"], ["Длина", "20 cm"], ["Стандарт USB", "USB4"], ["Скорость передачи данных", options.speed ?? "40 Gbps"], ["Разъем 1", "USB-C штекер"], ["Разъем 2", "USB-C штекер"]].filter(([name]) => !options.omit?.includes(name)).map(([name, value]) => ({ name, values: [value] }));
       const sku = options.sku ?? (options.skuFromUrl ? location.pathname.match(/(\d+)\/$/)?.[1] : "123");
-      const widgetStates = {
-        "webProductHeading-1": { sku, title: "Acme C20", seller: options.seller === null ? {} : { sellerId: options.seller ?? "s" } },
+      const card = options.cards?.[sku ?? ""];
+      const model = card?.model ?? "C20";
+      const properties = [["Цвет товара", options.color ? "Чёрный" : "Белый"], ["Модель", model], ["Производитель", "Acme"], ["Артикул производителя", model], ["Длина", "20 cm"], ["Стандарт USB", "USB4"], ["Скорость передачи данных", options.speed ?? "40 Gbps"], ["Разъем 1", "USB-C штекер"], ["Разъем 2", "USB-C штекер"]].filter(([name]) => !options.omit?.includes(name)).map(([name, value]) => ({ name, values: [value] }));
+      const searchPage = Number(location.searchParams.get("page") ?? "1");
+      const widgetStates = (location.pathname === "/search/" || location.pathname.startsWith("/category/")) && options.search ? searchWidgets(options.search(location.searchParams.get("text") ?? "", searchPage), location.searchParams.get("text") ?? "", searchPage) : {
+        "webProductHeading-1": { sku, title: card?.title ?? "Acme C20", seller: options.seller === null ? {} : { sellerId: card?.seller ?? options.seller ?? "s" } },
         "webSale-1": { offer: { offerId: "o", isAvailable: true }, cellTrackingInfo: { product: { sku } } },
         "webPrice-1": { price: "1000 ₽", isAvailable: true },
         "webShortCharacteristics-1": { characteristics: properties },
       };
-      const document = options.dnsCard && location.origin === "https://www.dns-shop.ru" ? dnsDocument() : {
+      const document = options.dnsCard && location.origin === "https://www.dns-shop.ru" ? options.dnsPage?.(location) ?? dnsDocument() : {
         querySelector: (selector: string) => {
           if ((captcha || location.href === options.pauseCard) && selector.includes("captcha")) return {};
           if (selector === '[data-role="items-count"]') return { textContent: "Ничего не найдено", closest: () => null };
@@ -95,9 +106,144 @@ function boundary(options: { captcha?: boolean; city?: string; seller?: string |
     }
     return { details: { structuredContent: data, rawContent } };
   }]));
-  return { tool, events, pages, clear: () => { captcha = false; } };
+  return { tool, events, pages, clear: () => { captcha = false; options.pauseCard = undefined; } };
 }
-async function withPublic<T>(fn: () => Promise<T>, count = 0, next = false, options: { seller?: string; emptySecond?: boolean; requests?: string[] } = {}): Promise<T> {
+const dnsLanding = "https://www.dns-shop.ru/product/12345678abcdd582/kabel-acme-c20/";
+const dnsExact: Query = { text: "кабель", city: "Москва", sources: ["dns"], requirements: [{ field: "sku", value: "1234567" }], selection: { kind: "product", models: ["Acme C20"] } };
+function dnsLandingBoundary(options: { arrive?: (url: URL) => string; document?: (location: URL) => DnsDocument } = {}) {
+  const b = boundary({ dnsCard: true, dnsPage: options.document ?? (() => dnsDocument({ title: "Кабель Acme C20" })) });
+  const create = b.tool.mcp__chrome_devtools_new_page;
+  b.tool.mcp__chrome_devtools_new_page = async args => {
+    const result = await create(args) as { details: { structuredContent: { createdPage: { id: number } } } };
+    const requested = new URL(String(args.url));
+    b.pages.set(result.details.structuredContent.createdPage.id, options.arrive?.(requested) ?? dnsLanding);
+    return result;
+  };
+  return b;
+}
+function changeDnsPayload(b: BrowserFixture, change: (data: DnsPayload) => void) {
+  const evaluate = b.tool.mcp__chrome_devtools_evaluate_script;
+  b.tool.mcp__chrome_devtools_evaluate_script = async args => {
+    const result = await evaluate(args) as { details: { rawContent: { type: string; text: string }[] } };
+    const text = result.details.rawContent[0].text;
+    const payload = JSON.parse(text.slice(text.indexOf("\n", text.indexOf("```json")) + 1, text.lastIndexOf("\n```")));
+    change(payload.data);
+    result.details.rawContent[0].text = "Script ran on page and returned:\n```json\n" + JSON.stringify(payload) + "\n```";
+    return result;
+  };
+}
+function dnsListingDocument(items: { id: string; sku: string; title: string }[]): DnsDocument {
+  const node = (text: string) => ({ nodeType: 1, childNodes: [{ nodeType: 3, textContent: text }], matches: () => false, closest: () => null });
+  const root = {
+    closest: () => null,
+    querySelectorAll: () => items.map(item => ({
+      parentElement: null,
+      getAttribute: (name: string) => name === "data-code" ? item.sku : `${item.id.slice(0, 8)}-${item.id.slice(8, 12)}-1234-9876-0000000${item.id.slice(12)}0`,
+      querySelector: (selector: string) => selector === "a.catalog-product__name" ? { ...node(item.title), getAttribute: () => `/product/${item.id}/kabel-acme-c25/` } : node("1000 ₽"),
+    })),
+  };
+  return {
+    querySelector: (selector: string) => selector === '[data-city-name]' ? { getAttribute: () => "Москва" } : null,
+    querySelectorAll: (selector: string) => {
+      if (!items.length && selector.includes('[data-role="items-count"]')) return [{ textContent: "Ничего не найдено", closest: () => null, matches: () => false }];
+      return selector === ".catalog-products" ? [root] : [];
+    },
+  };
+}
+test("точный поиск DNS использует уже открытую карточку один раз и проходит настоящий verify", async () => {
+  const b = dnsLandingBoundary();
+  const result = await runShopping(b.tool, dnsExact);
+  expect(result.state).toBe("complete");
+  expect(result.coverage[0]).toMatchObject({ pages: 1, candidates: 1, checkedCards: 1 });
+  expect(result.comparison.available.map(item => [item.offer.url, item.offer.sku])).toEqual([[dnsLanding, "1234567"]]);
+  expect(b.events.filter(event => event === "new_page")).toHaveLength(1);
+  expect(b.events.filter(event => event === "evaluate_script")).toHaveLength(1);
+  expect(b.pages.size).toBe(0);
+  const mismatched = await runShopping(dnsLandingBoundary().tool, { ...dnsExact, requirements: [{ field: "sku", value: "7654321" }] });
+  expect(mismatched.comparison.offers[0]?.status).toBe("rejected");
+  expect(mismatched.comparison.available).toEqual([]);
+});
+test("переход DNS на карточку не обходит проверку технического варианта и реестра", async () => {
+  const b = dnsLandingBoundary({ arrive: url => url.origin === "https://www.dns-shop.ru" ? dnsLanding : url.href });
+  const result = await runShopping(b.tool, { ...dnsExact, variantRequirements: direct.variantRequirements });
+  expect(result.coverage[0]).toMatchObject({ pages: 1, candidates: 1, checkedCards: 1 });
+  expect(result.comparison.available[0]?.proof?.status).toBe("confirmed");
+  expect(result.comparison.available[0]?.offer.variantDetails?.lengthMm).toBe(200);
+  expect(b.events.filter(event => event === dnsLanding)).toEqual([]);
+});
+for (const [name, change] of [
+  ["подмена URL", data => { data.offer.url = dnsLanding.replace("12345678", "22345678"); data.offer.productId = "22345678abcdd582"; data.offer.guid = "22345678-abcd-1234-9876-0000000d5820"; data.guid = data.offer.guid; data.productId = data.offer.productId; }],
+  ["чужая модель", data => { data.offer.title = "Кабель Acme C25"; data.offer.model = "C25"; }],
+  ["буквенный суффикс", data => { data.offer.title = "Кабель Acme C20X"; data.offer.model = "C20X"; }],
+  ["только неполная модель", data => { data.offer.title = "Кабель Acme"; data.offer.model = null; }],
+  ["код не совпал с URL", data => { data.offer.productId = "22345678abcdd582"; }],
+  ["код корня не совпал с карточкой", data => { data.productId = "22345678abcdd582"; }],
+  ["guid не совпал с URL", data => { data.guid = "22345678-abcd-1234-9876-0000000d5820"; }],
+  ["отсутствует SKU", data => { data.offer.sku = null; }],
+  ["некорректный SKU", data => { data.offer.sku = "sku-1234567"; }],
+  ["чужой город", data => { data.offer.city = "Казань"; }],
+] as [string, (data: DnsPayload) => void][]) test(`DNS arrival не подтверждает предложение: ${name}`, async () => {
+  const b = dnsLandingBoundary();
+  changeDnsPayload(b, change);
+  const result = await runShopping(b.tool, dnsExact);
+  expect(result.comparison.available).toEqual([]);
+  expect(result.comparison.offers).toEqual([]);
+  expect(result.coverage[0]?.reasons.length).toBeGreaterThan(0);
+  expect(b.events.filter(event => event === "new_page")).toHaveLength(1);
+  expect(b.events.filter(event => event === "evaluate_script")).toHaveLength(1);
+});
+test("карточка DNS должна совпадать с собственной моделью запроса, не просто со вторым финалистом", async () => {
+  const b = dnsLandingBoundary({ document: () => dnsDocument({ title: "Кабель Acme C25", model: "C25" }) });
+  const result = await runShopping(b.tool, { ...dnsExact, selection: { kind: "product", models: ["Acme C20", "Acme C25"] } });
+  expect(result.comparison.available).toEqual([]);
+  expect(result.coverage[0]?.pages).toBe(1);
+  expect(b.events.filter(event => event === "new_page")).toHaveLength(1);
+});
+test("уже открытая карточка DNS и вторая модель делят пять мест без повторного чтения", async () => {
+  const items = Array.from({ length: 5 }, (_, i) => ({ id: `${i + 2}2345678abcdd582`, sku: `${i + 2}234567`, title: "Кабель Acme C25" }));
+  const b = dnsLandingBoundary({
+    arrive: url => url.pathname === "/search/" && url.searchParams.get("q") === "Acme C20" ? dnsLanding : url.href,
+    document: location => {
+      if (location.pathname === "/search/") return dnsListingDocument(items);
+      if (location.href === dnsLanding) return dnsDocument({ title: "Кабель Acme C20" });
+      const id = location.pathname.split("/")[2];
+      return dnsDocument({ title: "Кабель Acme C25", model: "C25", sku: items.find(item => item.id === id)!.sku, guid: `${id.slice(0, 8)}-${id.slice(8, 12)}-1234-9876-0000000${id.slice(12)}0` });
+    },
+  });
+  const result = await runShopping(b.tool, { ...dnsExact, requirements: [], selection: { kind: "product", models: ["Acme C20", "Acme C25"] } });
+  expect(result.coverage[0]).toMatchObject({ pages: 2, candidates: 6, checkedCards: 5, limited: true });
+  expect(result.comparison.available.map(item => item.offer.sku)).toEqual(["1234567", "2234567", "3234567", "4234567", "5234567"]);
+  expect(b.events.filter(event => event === "new_page")).toHaveLength(6);
+  expect(b.events.filter(event => event === dnsLanding)).toEqual([]);
+});
+for (const decision of ["continue", "cancel"] as const) test(`DNS arrival сохраняется до решения на паузе второй модели: ${decision}`, async () => {
+  let paused = true;
+  const b = dnsLandingBoundary({
+    arrive: url => url.searchParams.get("q") === "Acme C20" ? dnsLanding : url.href,
+    document: location => {
+      if (location.href === dnsLanding) return dnsDocument({ title: "Кабель Acme C20" });
+      if (!paused) return dnsListingDocument([]);
+      return { querySelector: () => null, querySelectorAll: (selector: string) => selector.includes("captcha") ? [{ closest: () => null, querySelectorAll: () => [], getClientRects: () => [{ width: 1, height: 1 }] }] : [] };
+    },
+  });
+  const request: Query = { ...dnsExact, selection: { kind: "product", models: ["Acme C20", "Acme C25"] } };
+  const first = await runShopping(b.tool, request);
+  expect(first.state).toBe("paused");
+  expect(first.coverage[0]).toMatchObject({ pages: 2, candidates: 1, checkedCards: 1 });
+  expect(first.comparison.offers).toEqual([]);
+  const before = [...b.events];
+  expect((await runShopping(b.tool, request)).state).toBe("paused");
+  expect(b.events).toEqual(before);
+  paused = false;
+  const result = await resumeShopping(b.tool, decision);
+  expect(result?.state).toBe(decision === "continue" ? "complete" : "stopped");
+  expect(result?.coverage[0]?.checkedCards).toBe(1);
+  expect(result?.comparison.available.map(item => item.offer.sku)).toEqual(decision === "continue" ? ["1234567"] : []);
+  expect(b.events.filter(event => event === "new_page")).toHaveLength(2);
+  if (decision === "cancel") expect(b.events).toEqual(before);
+});
+
+async function withPublic<T>(fn: () => Promise<T>, count = 0, next = false, options: { seller?: string; emptySecond?: boolean; requests?: string[]; search?: SearchPages } = {}): Promise<T> {
   const saved = globalThis.fetch;
   globalThis.fetch = (async (input: string | URL | Request) => {
     const url = String(input);
@@ -105,6 +251,14 @@ async function withPublic<T>(fn: () => Promise<T>, count = 0, next = false, opti
     if (url.includes("market.yandex.ru")) return new Response('<noframes data-apiary="patch">' + JSON.stringify({ collections: { visibleSearchResult: { v: { total: 0 } } } }) + '</noframes>');
     if (!url.startsWith("https://www.ozon.ru/api/composer-api.bx/page/json/v2?url=")) throw new Error("Неожиданный синтетический HTTP-адрес");
     const inner = new URL(url).searchParams.get("url") ?? "";
+    if (options.search) {
+      const address = new URL(inner, "https://www.ozon.ru");
+      const text = address.searchParams.get("text") ?? "";
+      const fixture = options.search(text, Number(address.searchParams.get("page")));
+      if (fixture.mode === "blocked") return new Response("Доступ запрещён", { status: 403 });
+      if (fixture.mode === "render") return new Response("{}");
+      return new Response(JSON.stringify({ widgetStates: searchWidgets(fixture, text, Number(address.searchParams.get("page"))) }));
+    }
     const empty = options.emptySecond && new URL(inner, "https://www.ozon.ru").searchParams.get("page") === "2";
     const items = Array.from({ length: empty ? 0 : count }, (_, i) => ({ sku: String(123 + i), sellerId: options.seller, action: { link: `/product/cable-${123 + i}/` }, mainState: [{ type: "textAtom", textAtom: { text: "Кабель" } }] }));
     return new Response(JSON.stringify({ widgetStates: { "tileGridDesktop-1": { items }, "megaPaginator-1": { nextPage: next ? "/search/?text=%D0%BA%D0%B0%D0%B1%D0%B5%D0%BB%D1%8C&page=2" : null } } }));
@@ -419,6 +573,155 @@ test("обычный товар Ozon подтверждает исходное �
   const result = await runShopping(b.tool, { url: direct.url, city: "Москва", requirements: [{ field: "Цвет товара", value: "Чёрный" }] });
   expect(result.comparison.available.length).toBe(1);
   expect(result.comparison.available[0]?.offer.variant).toBeNull();
+});
+const selectedQuery: Query = { ...query, sources: ["ozon"], selection: { kind: "product", models: ["Acme C20", "Acme C25"] } };
+const firstModelItems = Array.from({ length: 5 }, (_, i) => ({ sku: String(123 + i), title: "Acme C20", seller: `s${i}` }));
+const secondModelItem = { sku: "128", title: "Acme C25", seller: "s5" };
+const selectedCards = Object.fromEntries([...firstModelItems, secondModelItem].map(item => [item.sku, { ...item, model: item.sku === "128" ? "C25" : "C20" }]));
+for (const models of [[], ["Acme C20"]]) test(`Ozon category читает вторую страницу и объясняет остаток: ${models.length}`, async () => {
+  const searches: [string, number][] = [];
+  const search: SearchPages = (_, page) => ({ items: [{ sku: page === 1 ? "123" : "124", title: "Acme C20" }], next: true });
+  const b = boundary({ skuFromUrl: true, search, landing: requested => {
+    if (requested.pathname === "/search/" && requested.searchParams.get("page") === "1") return `https://www.ozon.ru/category/cables-123/?category_was_predicted=true&deny_category_prediction=true&text=${encodeURIComponent(requested.searchParams.get("text")!)}`;
+    return requested.href;
+  } });
+  const result = await withPublic(() => runShopping(b.tool, { ...selectedQuery, selection: { kind: "product", models } }), 0, false, { search: (text, page) => {
+    searches.push([text, page]);
+    return { ...search(text, page), mode: page === 1 ? "render" : undefined };
+  } });
+  const text = models[0] ?? "кабель";
+  expect(searches).toEqual([[text, 1], [text, 2]]);
+  expect(result.state).toBe("complete");
+  expect(result.coverage[0]).toMatchObject({ pages: 2, candidates: 2, checkedCards: 2, limited: true });
+  expect(result.coverage[0]?.reasons.join(" ")).toMatch(/страниц/iu);
+  expect(result.comparison.available.map(item => item.offer.sku)).toEqual(["123", "124"]);
+  expect(openedSkus(b.events)).toEqual(["123", "124"]);
+});
+function openedSkus(events: string[]) {
+  return events.flatMap(event => /^https:\/\/www\.ozon\.ru\/product\//.test(event) ? [new URL(event).pathname.match(/(\d+)\/$/)![1]] : []);
+}
+test("две модели делят две страницы и пять карточек без вытеснения второго финалиста", async () => {
+  const b = boundary({ skuFromUrl: true, cards: selectedCards });
+  const searches: [string, number][] = [];
+  const result = await withPublic(() => runShopping(b.tool, selectedQuery), 0, false, { search: (text, page) => {
+    searches.push([text, page]);
+    expect(openedSkus(b.events)).toEqual([]);
+    return { items: text === "Acme C20" ? firstModelItems : [secondModelItem], next: true };
+  } });
+  expect(searches).toEqual([["Acme C20", 1], ["Acme C25", 1]]);
+  expect(result.coverage[0]).toMatchObject({ pages: 2, candidates: 6, checkedCards: 5, limited: true });
+  expect(result.comparison.available.map(item => item.offer.sku)).toEqual(["123", "128", "124", "125", "126"]);
+  expect(openedSkus(b.events)).toEqual(["123", "128", "124", "125", "126"]);
+});
+test("одна модель пропускает запчасти и проверяет товар со второй страницы", async () => {
+  const b = boundary({ skuFromUrl: true, cards: selectedCards });
+  const searches: [string, number][] = [];
+  const result = await withPublic(() => runShopping(b.tool, { ...selectedQuery, selection: { kind: "product", models: ["Acme C25"] } }), 0, false, { search: (text, page) => {
+    searches.push([text, page]);
+    return { items: page === 1 ? firstModelItems.map(item => ({ ...item, title: "Нож для Acme C25" })) : [secondModelItem], next: page === 1 };
+  } });
+  expect(searches).toEqual([["Acme C25", 1], ["Acme C25", 2]]);
+  expect(result.coverage[0]).toMatchObject({ pages: 2, candidates: 6, checkedCards: 1, limited: false });
+  expect(openedSkus(b.events)).toEqual(["128"]);
+  expect(result.coverage[0]?.reasons.join(" ")).toMatch(/аксессуар|запчаст|комплектующ/iu);
+});
+for (const duplicate of [false, true]) test(`пустая первая модель не отменяет вторую, дубликат=${duplicate}`, async () => {
+  const b = boundary({ skuFromUrl: true, cards: selectedCards });
+  const result = await withPublic(() => runShopping(b.tool, selectedQuery), 0, false, { search: text => ({ items: text === "Acme C20" && !duplicate ? [] : [secondModelItem] }) });
+  expect(result.coverage[0]).toMatchObject({ pages: 2, checkedCards: 1, limited: false, status: "candidates" });
+  expect(result.comparison.available.map(item => item.offer.sku)).toEqual(["128"]);
+  expect(openedSkus(b.events)).toEqual(["128"]);
+  if (duplicate) expect(result.coverage[0]?.reasons.join(" ")).toMatch(/повтор|дубликат/iu);
+});
+for (const decision of ["continue", "cancel"] as const) test(`пауза до второй выдачи сохраняет первую без повторов: ${decision}`, async () => {
+  const searches: [string, number][] = [];
+  const search: SearchPages = text => ({ items: text === "Acme C20" ? firstModelItems : [secondModelItem] });
+  const secondUrl = "https://www.ozon.ru/search/?text=Acme+C25&page=1";
+  const b = boundary({ skuFromUrl: true, cards: selectedCards, search, pauseCard: secondUrl });
+  await withPublic(async () => {
+    const paused = await runShopping(b.tool, selectedQuery);
+    expect(paused.state).toBe("paused");
+    expect(paused.coverage[0]).toMatchObject({ candidates: 5, checkedCards: 0 });
+    const beforeDecision = [...b.events];
+    expect((await runShopping(b.tool, selectedQuery)).state).toBe("paused");
+    expect(b.events).toEqual(beforeDecision);
+    if (decision === "continue") b.clear();
+    const resumed = await resumeShopping(b.tool, decision);
+    if (decision === "cancel") {
+      expect(resumed?.stop?.reason).toBe("cancelled");
+      expect(b.events).toEqual(beforeDecision);
+    } else {
+      expect(resumed?.state).toBe("complete");
+      expect(resumed?.coverage[0]).toMatchObject({ pages: 2, checkedCards: 5 });
+      expect(resumed?.comparison.available.map(item => item.offer.sku)).toEqual(["123", "128", "124", "125", "126"]);
+    }
+    expect(searches).toEqual([["Acme C20", 1], ["Acme C25", 1]]);
+  }, 0, false, { search: (text, page) => { searches.push([text, page]); return { ...search(text, page), mode: text === "Acme C25" ? "render" : undefined }; } });
+});
+test("пустая выдача после продолжения восстанавливает статус накопленных нерелевантных кандидатов", async () => {
+  const searches: [string, number][] = [];
+  const search: SearchPages = text => ({ items: text === "Acme C20" ? [{ sku: "123", title: "Нож для Acme C20" }] : [] });
+  const b = boundary({ search, pauseCard: "https://www.ozon.ru/search/?text=Acme+C25&page=1" });
+  await withPublic(async () => {
+    const paused = await runShopping(b.tool, selectedQuery);
+    expect(paused.state).toBe("paused");
+    expect(paused.coverage[0]).toMatchObject({ status: "manual_check", candidates: 1, checkedCards: 0 });
+    b.clear();
+    const resumed = await resumeShopping(b.tool, "continue");
+    expect(resumed?.state).toBe("complete");
+    expect(resumed?.coverage[0]).toMatchObject({ status: "candidates", pages: 2, candidates: 1, checkedCards: 0, limited: false });
+    expect(resumed?.coverage[0]?.reasons.join(" ")).toMatch(/аксессуар|запчаст/iu);
+    expect(resumed?.comparison.offers).toEqual([]);
+    expect(openedSkus(b.events)).toEqual([]);
+    expect(searches).toEqual([["Acme C20", 1], ["Acme C25", 1]]);
+  }, 0, false, { search: (text, page) => { searches.push([text, page]); return { ...search(text, page), mode: text === "Acme C25" ? "render" : undefined }; } });
+});
+test("пустой список моделей сохраняет исходный текст и отсекает длинный вариант до карточек", async () => {
+  const b = boundary({ skuFromUrl: true });
+  const searches: [string, number][] = [];
+  const result = await withPublic(() => runShopping(b.tool, { ...selectedQuery, selection: { kind: "product", models: [] }, variantRequirements: direct.variantRequirements }), 0, false, { search: (text, page) => {
+    searches.push([text, page]);
+    return { items: [{ sku: "123", title: "Acme C20 20 cm USB4" }, { sku: "124", title: "Acme C20 0,5 м USB4" }] };
+  } });
+  expect(searches).toEqual([["кабель", 1]]);
+  expect(result.coverage[0]).toMatchObject({ candidates: 2, checkedCards: 1, limited: false });
+  expect(openedSkus(b.events)).toEqual(["123"]);
+  expect(result.comparison.available[0]?.proof?.status).toBe("confirmed");
+  expect(result.coverage[0]?.reasons.join(" ")).toMatch(/вариант/iu);
+});
+for (const mismatch of ["model", "seller", "sku"] as const) test(`selection повторно проверяет карточку: ${mismatch}`, async () => {
+  const cards = { "123": { title: "Acme C20", model: "C20", seller: "s" } };
+  if (mismatch === "model") cards["123"] = { title: "Acme C30", model: "C30", seller: "s" };
+  if (mismatch === "seller") cards["123"].seller = "other";
+  const b = boundary({ skuFromUrl: true, cards, sku: mismatch === "sku" ? "124" : undefined });
+  const result = await withPublic(() => runShopping(b.tool, selectedQuery), 0, false, { search: text => ({ items: text === "Acme C20" ? [{ sku: "123", title: "Acme C20" }] : [] }) });
+  expect(result.coverage[0]?.checkedCards).toBe(1);
+  expect(result.comparison.available).toEqual([]);
+  expect(result.comparison.offers[0]?.status).toBe(mismatch === "model" ? "rejected" : "insufficient_data");
+});
+test("блокировка второй выдачи не открывает накопленные карточки", async () => {
+  const b = boundary({ skuFromUrl: true, cards: selectedCards });
+  const result = await withPublic(() => runShopping(b.tool, selectedQuery), 0, false, { search: text => text === "Acme C20" ? { items: firstModelItems } : { items: [], mode: "blocked" } });
+  expect(result.coverage[0]).toMatchObject({ status: "blocked", candidates: 5, checkedCards: 0 });
+  expect(openedSkus(b.events)).toEqual([]);
+});
+test("полностью нерелевантная выдача не называется пустым каталогом", async () => {
+  const b = boundary();
+  const result = await withPublic(() => runShopping(b.tool, selectedQuery), 0, false, { search: () => ({ items: [{ sku: "123", title: "Нож для Acme C20" }, { sku: "124", title: "Книга о жизни [Цифровая книга]" }, { sku: "125", title: "Кружка 1 шт" }, { sku: "126", title: "Swanson Kids Multivitamin Gummies" }] }) });
+  expect(result.coverage[0]).toMatchObject({ status: "candidates", checkedCards: 0, limited: false });
+  expect(result.coverage[0]?.reasons.join(" ")).toMatch(/аксессуар|запчаст/iu);
+  expect(b.events).toEqual([]);
+});
+for (const invalid of [
+  { ...direct, selection: { kind: "product", models: [] } },
+  ...[null, undefined, {}, { kind: "product", models: ["Acme C20", "Acme C20"] }, { kind: "product", models: ["https://example.org"] }, { kind: "other", models: [] }, { kind: "product", models: ["a", "b", "c"] }].map(selection => ({ ...query, selection })),
+]) test(`selection отклоняется до HTTP и браузера: ${JSON.stringify(invalid.selection)}`, async () => {
+  const b = boundary();
+  const requests: string[] = [];
+  const result = await withPublic(() => runShopping(b.tool, invalid as Query), 0, false, { requests });
+  expect(result.stop?.reason).toBe("unsupported");
+  expect(requests).toEqual([]);
+  expect(b.events).toEqual([]);
 });
 for (const options of [{ seller: null }, { city: "Казань" }]) test(`не ранжирует неполные условия ${JSON.stringify(options)}`, async () => {
   const result = await runShopping(boundary(options).tool, direct);

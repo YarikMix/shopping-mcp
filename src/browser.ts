@@ -63,6 +63,14 @@ function fields(value: unknown, depth = 0): unknown {
   return result;
 }
 
+function modelInSlug(model: string, slug: string): boolean {
+  const compact = model.normalize("NFKC").toLowerCase().trim().replace(/[‐‑–—_]/g, "-").replace(/(?<=[a-z])[ -]+(?=\d)|(?<=\d)[ -]+(?=[a-z])/g, "");
+  const parts = compact.split(/[ -]+/);
+  if (parts.some(part => !/^[a-z0-9]+$/.test(part))) return false;
+  const pattern = parts.map(part => part.replace(/(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])/g, "[-_]?")).join("[-_]+");
+  return new RegExp(`(?:^|[-_])${pattern}(?=$|[-_](?!\\d))`, "i").test(slug);
+}
+
 // Канонизация разрешена лишь до первого снимка и только для наблюдаемых маршрутов
 function firstArrival(input: PageRead, requested: URL, current: URL): boolean {
   if (current.href === requested.href) return true;
@@ -75,6 +83,8 @@ function firstArrival(input: PageRead, requested: URL, current: URL): boolean {
   });
   if (input.source === "dns" && input.operation === "search" && requested.pathname === "/search/" && requested.searchParams.get("p") === "1") {
     const q = requested.searchParams.get("q");
+    const card = /^\/product\/[a-fA-F0-9]{16}\/([A-Za-z0-9_-]+)\/$/.exec(current.pathname);
+    if (q && input.exactModel === q && card && current.href === `${current.origin}${current.pathname}` && readAddress({ source: "dns", operation: "card", url: current.href }) && modelInSlug(q, card[1])) return true;
     if (!q || values.get("q") !== q) return false;
     if (current.pathname === "/search/") return exact({ q, p: "1", category: /^[a-fA-F0-9]{16}$/ });
     return /^\/catalog\/[a-fA-F0-9]{16}\/[A-Za-z0-9_-]+\/$/.test(current.pathname) && values.get("stock") === "now-today-tomorrow-later-out_of_stock" && values.get("order") === "popular" && exact({ q, stock: "now-today-tomorrow-later-out_of_stock", order: "popular" });
@@ -102,6 +112,10 @@ function firstArrival(input: PageRead, requested: URL, current: URL): boolean {
       const text = requested.searchParams.get("text");
       if (!text || values.get("text") !== text) return false;
       if (current.pathname === "/search/" && values.get("from_global") === "true") return exact({ text, from_global: "true", __rr: "1" });
+      if (/^\/category\/[A-Za-z0-9_-]+\/$/.test(current.pathname)) {
+        return values.get("category_was_predicted") === "true" && values.get("deny_category_prediction") === "true" &&
+          exact({ text, category_was_predicted: "true", deny_category_prediction: "true" });
+      }
       const servicePair = (!values.has("__rr") && !values.has("abt_att")) || (values.get("__rr") === "1" && values.get("abt_att") === "1");
       if (!servicePair) return false;
       if (current.pathname === "/search/") {
@@ -187,6 +201,8 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
       try { current = new URL(page.url); } catch { return stop("origin_changed"); }
       if (current.origin !== identity.origin) stop("origin_changed");
       if (acceptedHref ? current.href !== acceptedHref : !firstArrival(input, url!, current)) stop("uncertain_outcome");
+      // Точный DNS-поиск фиксируется уже по первому наблюдению, до корня снимка
+      if (input.source === "dns" && input.operation === "search" && input.exactModel !== undefined) acceptedHref = current.href;
       if (page.dialog !== undefined && page.dialog !== null) stop("uncertain_outcome");
     }
     const pausedDocument = pausedDocuments.get(input);
@@ -257,7 +273,7 @@ export async function readPage<T extends PageData>(tool: Tool, input: PageRead<T
       await call("close_page", { pageId: identity.pageId });
       temporary.get(tool)!.delete(identityKey(identity));
     }
-    return { status: "ok", data, identity, checkedAt };
+    return { status: "ok", data, identity, checkedAt, url: acceptedHref };
   } catch (error) {
     const reason = error instanceof Stop ? error.reason : "uncertain_outcome";
     const evidence = [];

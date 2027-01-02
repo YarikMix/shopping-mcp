@@ -324,7 +324,7 @@ function listing(fields: unknown, page: number, checkedAt: string): Listing {
   const data = record(fields);
   const offers = decodeOffers(data, checkedAt);
   const status = offers.length ? "candidates" : "unrecognized";
-  return { source: "yandex_market", status: data.status === "empty" ? "empty" : status, offers: data.status === "empty" ? [] : offers, page, hasNextPage: page === 1 && data.hasNextPage === true, checkedAt, reasons: [], evidence: [] };
+  return { source: "yandex_market", status: data.status === "empty" ? "empty" : status, offers: data.status === "empty" ? [] : offers, page, hasNextPage: data.hasNextPage === true, checkedAt, reasons: [], evidence: [] };
 }
 
 function unescapeAttribute(value: string): string {
