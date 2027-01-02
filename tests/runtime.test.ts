@@ -69,7 +69,7 @@ type SearchPages = (text: string, page: number) => SearchFixture;
 function searchWidgets(fixture: SearchFixture, text: string, page = 1) {
   return { "tileGridDesktop-1": { items: fixture.items.map(item => ({ sku: item.sku, sellerId: item.seller ?? "s", action: { link: `/product/cable-${item.sku}/` }, mainState: [{ type: "textAtom", textAtom: { text: item.title } }] })) }, "megaPaginator-1": { nextPage: fixture.next ? `/search/?text=${encodeURIComponent(text)}&page=${page + 1}` : null } };
 }
-function boundary(options: { marketTitle?: string; captcha?: boolean; city?: string; seller?: string | null; dnsCard?: boolean; dnsPage?: (location: URL) => DnsDocument; pauseCard?: string; sku?: string; skuFromUrl?: boolean; unrecognizedCards?: readonly string[]; omit?: readonly string[]; speed?: string; jsonChallenge?: string; color?: boolean; cards?: Record<string, { title: string; model?: string; seller?: string; properties?: string[][] }>; search?: SearchPages; landing?: (url: URL) => string } = {}) {
+function boundary(options: { marketTitle?: string; captcha?: boolean; city?: string; seller?: string | null; dnsCard?: boolean; dnsPage?: (location: URL) => DnsDocument; pauseCard?: string; sku?: string; skuFromUrl?: boolean; unrecognizedCards?: readonly string[]; omit?: readonly string[]; speed?: string; jsonChallenge?: string; color?: boolean; cards?: Record<string, { title: string; model?: string; seller?: string; city?: string; properties?: string[][] }>; search?: SearchPages; landing?: (url: URL) => string } = {}) {
   const events: string[] = [];
   const pages = new Map<number, string>();
   let id = 0;
@@ -113,7 +113,7 @@ function boundary(options: { marketTitle?: string; captcha?: boolean; city?: str
         querySelectorAll: (selector: string) => {
           if ((captcha || location.href === options.pauseCard) && selector.includes("captcha")) return [{ matches: () => false, closest: () => null, getClientRects: () => [{ width: 100, height: 20 }], querySelectorAll: () => [], parentElement: null }];
           if (selector.split(",").some(part => part.trim() === '[data-role="items-count"]')) return [{ textContent: "Ничего не найдено", closest: () => null, matches: (selector: string) => selector === '[data-role="items-count"]' }];
-          if (selector === 'script[type="application/json"]') return [{ textContent: JSON.stringify({ widgetStates: options.unrecognizedCards?.includes(location.href) ? {} : widgetStates, error: options.jsonChallenge, location: { current: { city: options.city ?? "Москва" } } }) }];
+          if (selector === 'script[type="application/json"]') return [{ textContent: JSON.stringify({ widgetStates: options.unrecognizedCards?.includes(location.href) ? {} : widgetStates, error: options.jsonChallenge, location: { current: { city: card?.city ?? options.city ?? "Москва" } } }) }];
           if (selector.includes("webAddToCart")) return [{ innerText: "В корзину", getClientRects: () => [{}], closest: () => null, parentElement: null }];
           return [];
         },
@@ -884,7 +884,7 @@ test("точное предложение во втором магазине о�
   const reads: string[] = [];
   globalThis.fetch = (async input => {
     const url = String(input); reads.push(url);
-    if (url.startsWith("https://www.ozon.ru/")) return new Response(JSON.stringify({ widgetStates: searchWidgets({ items: [{ sku: "123", title: packSyrup }] }, syrup.text!) }));
+    if (url.startsWith("https://www.ozon.ru/")) return new Response(JSON.stringify({ widgetStates: searchWidgets({ items: [{ sku: "125", title: "Barline Сироп премиальный 375 мл" }, { sku: "123", title: packSyrup }] }, syrup.text!) }));
     if (url.startsWith("https://market.yandex.ru/search?")) return new Response('<noframes data-apiary="patch">' + JSON.stringify({ collections: {
       productShowPlace: { p: { productId: "123", productSnippetId: "prime-offer1", urls: { direct: marketSyrupUrl } } },
       productSnippet: { "prime-offer1": { productPayload: { title: { value: exactSyrup } }, baobabPayload: { wareId: "offer1", shopId: "shop1", marketSku: "sku1" } } },
@@ -953,6 +953,88 @@ test("сбой дополнительных сведений DNS сохраня�
   expect(result.comparison.alternatives?.map(item => item.alternative?.kind)).toEqual(["pack"]);
   expect(result.comparison.alternatives?.[0]?.dnsDetails?.status).toBe("unrecognized");
   expect(b.events.filter(event => event.includes("/product/22345678abcdd582/"))).toEqual([]);
+});
+test("неизвестные варианты сохраняют бюджет для точного товара расширения", async () => {
+  const first = ["Корица", "Кардамон", "Мускат"].map((flavor, i) => ({ sku: String(101 + i), title: `Barline Сироп ${flavor} 375 мл` }));
+  first.push(...["104", "105"].map(sku => ({ sku, title: packSyrup })));
+  const cards = Object.fromEntries(first.map(item => [item.sku, { title: item.title, city: "", properties: [] }]));
+  cards["106"] = { title: exactSyrup, city: "Москва", properties: [] };
+  const b = boundary({ skuFromUrl: true, cards });
+  const searches: string[] = [];
+  const result = await withPublic(() => runShopping(b.tool, syrup), 0, false, { search: text => {
+    searches.push(text);
+    return { items: text === syrup.text ? first : [{ sku: "106", title: exactSyrup }] };
+  } });
+  expect(searches).toEqual([syrup.text, syrup.alternatives!.widerText]);
+  expect(openedSkus(b.events)).toEqual(["104", "105", "106"]);
+  expect(result.coverage[0]).toMatchObject({ pages: 2, expanded: true, checkedCards: 3 });
+  expect(result.comparison.available.map(item => item.offer.sku)).toEqual(["106"]);
+  expect(result.comparison.alternatives ?? []).toEqual([]);
+});
+for (const proven of [true, false]) test(`отложенная карточка после замены подтверждена=${proven}`, async () => {
+  const generic = "Barline Сироп премиальный 375 мл";
+  const b = boundary({ skuFromUrl: true, cards: { "101": { title: proven ? exactSyrup : generic, properties: [] }, "102": { title: packSyrup, properties: [] }, "103": { title: generic, properties: [] } } });
+  const searches: [string, number][] = [];
+  const result = await withPublic(() => runShopping(b.tool, syrup), 0, false, { search: (text, page) => {
+    searches.push([text, page]);
+    return { items: page === 1 ? [{ sku: "101", title: generic }, { sku: "102", title: packSyrup }] : [{ sku: "101", title: generic }, { sku: "103", title: generic }], next: page === 1 };
+  } });
+  expect(searches).toEqual([[syrup.text!, 1], [syrup.text!, 2]]);
+  expect(openedSkus(b.events)).toEqual(proven ? ["102", "101"] : ["102", "101", "103"]);
+  expect(result.coverage[0]?.reasons.join(" ")).toMatch(/повтор/iu);
+  expect(result.comparison.available.map(item => item.offer.sku)).toEqual(proven ? ["101"] : []);
+  expect(result.comparison.alternatives?.map(item => item.offer.sku) ?? []).toEqual(proven ? [] : ["102"]);
+});
+test("остаток бюджета отложенных сохраняет порядок двух выдач и единую причину лимита", async () => {
+  const generic = "Barline Сироп премиальный 375 мл";
+  const first = ["101", "102", "103"].map(sku => ({ sku, title: generic }));
+  const second = ["101", "104", "105", "106", "107"].map(sku => ({ sku, title: generic }));
+  const b = boundary({ skuFromUrl: true, cards: Object.fromEntries([...first, ...second].map(item => [item.sku, { title: generic, properties: [] }])) });
+  const result = await withPublic(() => runShopping(b.tool, syrup), 0, false, { search: text => ({ items: text === syrup.text ? first : second }) });
+  expect(openedSkus(b.events)).toEqual(["101", "102", "103", "104", "105"]);
+  expect(result.coverage[0]).toMatchObject({ pages: 2, expanded: true, checkedCards: 5, limited: true });
+  expect(result.coverage[0]?.reasons.filter(reason => /кандидаты.*лимита пяти карточек/iu.test(reason))).toHaveLength(1);
+});
+for (const failure of ["blocked", "denied", "pause"] as const) test(`отложенные не обходят расширение: ${failure}`, async () => {
+  const generic = "Barline Сироп премиальный 375 мл";
+  const expandedUrl = "https://www.ozon.ru/search/?text=%D1%81%D0%B8%D1%80%D0%BE%D0%BF+%D0%92%D0%B0%D0%BD%D0%B8%D0%BB%D1%8C&page=1";
+  const b = boundary({ skuFromUrl: true, cards: { "101": { title: generic, properties: [] } }, search: () => ({ items: [] }), pauseCard: failure === "pause" ? expandedUrl : undefined });
+  if (failure === "denied") {
+    const original = b.tool.mcp__chrome_devtools_list_pages;
+    b.tool.mcp__chrome_devtools_list_pages = async args => {
+      const response = await original(args) as { details: { structuredContent: Record<string, unknown> } };
+      response.details.structuredContent.errorCode = "PERMISSION_DENIED";
+      return response;
+    };
+  }
+  await withPublic(async () => {
+    const result = await runShopping(b.tool, syrup);
+    expect(openedSkus(b.events)).toEqual([]);
+    if (failure === "pause") {
+      expect(result.state).toBe("paused");
+      expect((await resumeShopping(b.tool, "cancel"))?.state).toBe("stopped");
+      expect(openedSkus(b.events)).toEqual([]);
+    } else if (failure === "denied") expect(result.stop?.reason).toBe("denied");
+    else expect(result.coverage[0]?.status).toBe("blocked");
+  }, 0, false, { search: text => text === syrup.text ? { items: [{ sku: "101", title: generic }] } : { items: [], mode: failure === "blocked" ? "blocked" : "render" } });
+});
+for (const failure of ["unrecognized", "pause"] as const) test(`сбой или пауза самой отложенной карточки не открывает следующую: ${failure}`, async () => {
+  const generic = "Barline Сироп премиальный 375 мл";
+  const cardUrl = "https://www.ozon.ru/product/cable-101/";
+  const b = boundary({ skuFromUrl: true, cards: { "101": { title: generic, properties: [] }, "102": { title: generic, properties: [] } }, unrecognizedCards: failure === "unrecognized" ? [cardUrl] : [], pauseCard: failure === "pause" ? cardUrl : undefined });
+  await withPublic(async () => {
+    const result = await runShopping(b.tool, syrup);
+    expect(openedSkus(b.events)).toEqual(["101"]);
+    expect(result.coverage[0]?.checkedCards).toBe(1);
+    if (failure === "pause") {
+      expect(result.state).toBe("paused");
+      b.clear();
+      const resumed = await resumeShopping(b.tool, "continue");
+      expect(resumed?.state).toBe("complete");
+      expect(resumed?.coverage[0]?.checkedCards).toBe(2);
+      expect(openedSkus(b.events)).toEqual(["101", "102"]);
+    } else expect(result.coverage[0]?.status).toBe("unrecognized");
+  }, 0, false, { search: text => ({ items: text === syrup.text ? [{ sku: "101", title: generic }, { sku: "102", title: generic }] : [] }) });
 });
 test("пять потенциально точных товаров не вытесняются альтернативой", async () => {
   const items = Array.from({ length: 6 }, (_, i) => ({ sku: String(101 + i), title: "Barline Сироп Ваниль" }));
