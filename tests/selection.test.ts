@@ -13,6 +13,16 @@ test("точный товар, затем фасовка, затем друго�
   expect(classifyProduct(syrup, cards[1])).toMatchObject({ kind: "pack", requested: "375 ml", actual: "1000 ml", quantity: { value: 1000, unit: "ml" } });
   expect(classifyProduct(syrup, cards[1]).evidence).toContainEqual({ field: "Вкус", value: "Ваниль", url: cards[1].url, checkedAt: cards[1].checkedAt });
 });
+test("явный другой вкус не занимает точную очередь, неполное название допускает уточнение", () => {
+  const other = offer("1", "Barline Сироп Карамель 375 мл");
+  const generic = offer("2", "Barline Сироп премиальный 375 мл");
+  const exact = offer("3", "Barline Сироп Ваниль 375 мл");
+  expect(classifyProduct(syrup, other).kind).toBe("excluded");
+  expect(classifyProduct(syrup, offer("4", "Barline Сироп Ваниль Карамель 375 мл")).kind).toBe("excluded");
+  expect(classifyProduct(syrup, offer("5", "Barline Сироп Ваниль (Vanilla) 375 мл")).kind).toBe("exact");
+  expect(groupCandidates(syrup, [other, generic, exact]).exact).toEqual([exact, generic]);
+  expect(classifyProduct(syrup, { ...generic, evidence: [{ field: "Вкус", value: "Ваниль", url: generic.url, checkedAt: generic.checkedAt }] }).kind).toBe("exact");
+});
 test("не подменяет вкус, размерность, состав и категорию", () => {
   for (const title of ["Barline Сироп Карамель 375 мл", "Barline Сироп Ваниль-карамель 375 мл", "Barline Сироп без ванили 375 мл", "Barline Сироп Ваниль 2 × 375 мл", "Barline Сироп Ваниль 375 г", "Rioba Сироп Ваниль 1 л", "Barline Свеча Ваниль 375 мл", "Barline Сироп Ваниль 10%", "Barline Сироп набор Ваниль и Карамель 375 мл", "Barline Сироп Ваниль или Карамель 375 мл"])
     expect(["excluded", "unknown"]).toContain(classifyProduct(syrup, offer("1", title)).kind);

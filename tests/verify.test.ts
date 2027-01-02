@@ -428,9 +428,19 @@ test("явная смена идентичности исключает заме
   for (const patch of [{ sellerId: "other" }, { sku: "other" }, { productId: "other" }, { variant: "other" }, { url: "https://www.ozon.ru/product/other-456/" }, { source: "dns" as const }]) {
     expect(verifyProduct(syrup, listing, { ...listing, ...patch }, null).status).toBe("rejected");
   }
-  for (const patch of [{ sellerId: null }, { sku: null, productId: null }, { variant: null }]) {
+  for (const patch of [{ sellerId: null }, { sku: null, productId: null }]) {
     const card = syrupCard(patch);
     expect(verifyProduct(syrup, card, card, null)).toMatchObject({ status: "insufficient_data", alternative: { kind: "pack" } });
+  }
+});
+
+for (const source of ["dns", "ozon"] as const) test(`направленное обогащение выдачи сохраняет подтверждение: ${source}`, () => {
+  const card = syrupCard({ source, sellerId: source === "dns" ? null : "s", variant: null });
+  const listing = { ...card, manufacturer: null, model: null, article: null, offerId: null };
+  expect(verifyProduct(syrup, listing, card, null)).toMatchObject({ status: "confirmed", alternative: { kind: "pack" } });
+  for (const patch of [{ sku: null }, { productId: null }, { manufacturer: null, article: null }]) {
+    const known = syrupCard({ source, sellerId: source === "dns" ? null : "s", article: "known" });
+    expect(verifyProduct(syrup, known, { ...known, ...patch }, null).status).not.toBe("confirmed");
   }
 });
 

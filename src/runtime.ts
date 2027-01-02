@@ -2,8 +2,8 @@ import { checkBrowser, readPage, resumePage } from "./browser.ts";
 import type { BrowserBinding, BrowserFailure } from "./browser.ts";
 import { readAddress, readPublic } from "./http.ts";
 import { compare } from "./compare.ts";
-import { validSelection, selectCandidates, validAlternatives } from "./selection.ts";
-import { verify, withVariantDetails } from "./verify.ts";
+import { validSelection, selectCandidates, validAlternatives, groupCandidates } from "./selection.ts";
+import { verify, verifyProduct, matchesListing, withVariantDetails } from "./verify.ts";
 import { lookupCertification } from "./registry.ts";
 import { searchDns, readDnsCard, readDnsDetails } from "./sources/dns.ts";
 import { searchMarket, readMarketCard } from "./sources/yandex-market.ts";
@@ -40,15 +40,6 @@ function validQuery(query: unknown): query is Query {
     if (variant.certification !== undefined && !["usb_if", "thunderbolt", "either"].includes(variant.certification as string)) return false;
   }
   return validAlternatives(query as Query);
-}
-function matchesListing(listing: Offer, card: Offer): boolean {
-  // Обогащение допустимо только после привязки к той же ссылке, SKU и продавцу
-  for (const field of ["source", "url", "productId", "sku"] as const) if (!listing[field] || listing[field] !== card[field]) return false;
-  if (listing.source !== "dns" && (!listing.sellerId || listing.sellerId !== card.sellerId)) return false;
-  for (const field of ["model", "manufacturer", "article", "variant", "sellerId", "offerId"] as const) {
-    if (listing[field] !== null && listing[field] !== card[field]) return false;
-  }
-  return true;
 }
 const adapters = {
   dns: { search: searchDns, card: readDnsCard },
@@ -94,30 +85,31 @@ function completeIdentity(offer: Offer): boolean {
   return !!(offer.productId && offer.sku && (offer.source === "dns" || offer.sellerId));
 }
 const offerKey = (offer: Offer) => JSON.stringify([offer.url, offer.sku, offer.sellerId, offer.offerId, offer.variant]);
-async function collect(session: Session, io: ShoppingIO, query: Query) {
-  let hasReadableCard = false;
-  async function check(source: Source, ref: OfferRef, listing?: Offer, opened?: Offer): Promise<boolean> {
+type CardOutcome = "read" | "failed" | "stopped";
+function cardChecker(session: Session, io: ShoppingIO, query: Query) {
+  const readable = new Set<Source>();
+  return async (source: Source, ref: OfferRef, listing?: Offer, opened?: Offer): Promise<CardOutcome> => {
     const coverage = session.result.coverage.find(item => item.source === source)!;
     if (!opened) coverage.checkedCards++;
     const card = opened ? { status: "ok" as const, offer: opened } : await adapters[source].card(ref, io);
     coverage.checkedAt = new Date().toISOString();
-    if (card.status === "stopped") { stop(session, card); return false; }
+    if (card.status === "stopped") { stop(session, card); return "stopped"; }
     if (card.status !== "ok") {
-      if (card.status !== "unrecognized" || !hasReadableCard) coverage.status = card.status === "paused" ? "manual_check" : card.status;
+      if (query.alternatives || card.status !== "unrecognized" || !readable.has(source)) coverage.status = card.status === "paused" ? "manual_check" : card.status;
       const reason = card.status === "paused" ? "Карточка не подтверждена" : `Карточка не подтверждена (${card.reason}): ${ref.url}`;
       coverage.reasons.push(reason);
       if (listing) session.offers.push({ offer: listing, status: "insufficient_data", reasons: [reason], proof: null, priceChanged: false });
-      return true;
+      return "failed";
     }
-    hasReadableCard = true;
+    readable.add(source);
     // Нормализация обязательна до выбора записи сертификации
     const offer = withVariantDetails(card.offer);
     let proof = null;
     if (query.variantRequirements?.certification) {
       proof = await lookupCertification(offer, io, query.variantRequirements.certification);
-      if (proof.status === "stopped") { stop(session, proof); return false; }
+      if (proof.status === "stopped") { stop(session, proof); return "stopped"; }
     }
-    const verified = verify(query, listing ?? offer, offer, proof);
+    const verified = query.alternatives ? verifyProduct(query, listing ?? offer, offer, proof) : verify(query, listing ?? offer, offer, proof);
     const matched = !listing || matchesListing(listing, offer);
     if (!completeIdentity(offer) || !matched) {
       if (verified.status === "confirmed") verified.status = "insufficient_data";
@@ -127,20 +119,28 @@ async function collect(session: Session, io: ShoppingIO, query: Query) {
     coverage.status = "candidates";
     if (source === "dns" && (query.dnsDetails?.stock || query.dnsDetails?.history)) {
       const details = await readDnsDetails(reference(offer, query.city), io);
-      if (details.status === "stopped") { stop(session, details); return false; }
+      if (details.status === "stopped") { stop(session, details); return "stopped"; }
       verified.dnsDetails = details;
-      if (details.status !== "ok") coverage.reasons.push("Дополнительные сведения DNS недоступны");
-      else coverage.reasons.push(...details.reasons);
+      if (details.status !== "ok") {
+        coverage.reasons.push("Дополнительные сведения DNS недоступны");
+        if (query.alternatives) {
+          coverage.status = details.status === "paused" ? "manual_check" : details.status;
+          return "failed";
+        }
+      } else coverage.reasons.push(...details.reasons);
     }
-    return true;
-  }
+    return "read";
+  };
+}
+async function collect(session: Session, io: ShoppingIO, query: Query) {
+  const readCard = cardChecker(session, io, query);
+  const check = async (source: Source, ref: OfferRef, listing?: Offer, opened?: Offer) => await readCard(source, ref, listing, opened) !== "stopped";
   if (!query.city?.trim()) {
     for (const coverage of session.result.coverage) coverage.reasons = ["Уточните город до проверки региональных условий"];
     return;
   }
   for (const coverage of session.result.coverage) {
     const source = coverage.source;
-    hasReadableCard = false;
     session.source = source;
     coverage.reasons = [];
     if (query.url) {
@@ -228,6 +228,133 @@ async function collect(session: Session, io: ShoppingIO, query: Query) {
     if (coverage.limited) coverage.reasons.push("Проверено не более двух страниц и пяти разных карточек, это не минимум всего рынка");
   }
 }
+async function collectAlternatives(session: Session, io: ShoppingIO, query: Query): Promise<void> {
+  if (!query.city.trim()) {
+    for (const coverage of session.result.coverage) coverage.reasons = ["Уточните город до проверки региональных условий"];
+    return;
+  }
+  const policy = query.alternatives!;
+  const check = cardChecker(session, io, query);
+  const stopped = () => session.result.state === "stopped";
+  const states = session.result.coverage.map(coverage => {
+    coverage.expanded = false;
+    coverage.reasons = [];
+    return { coverage, candidates: [] as Offer[], groups: groupCandidates(query, []), seen: new Set<string>(), checked: new Set<string>(), opened: new Map<string, Offer>(), hasNext: false, failed: false };
+  });
+  type SearchState = typeof states[number];
+  let failed = false;
+  const exactAvailable = () => session.offers.some(item => !item.alternative && item.status === "confirmed" && item.offer.inStock === true && item.offer.orderable === true);
+  const topAvailable = () => session.offers.some(item => item.alternative?.kind === (policy.allowPack ? "pack" : "brand") && item.status === "confirmed" && item.offer.inStock === true && item.offer.orderable === true);
+  function limit(state: SearchState, reason: string) {
+    state.coverage.limited = true;
+    state.coverage.reasons.push(reason);
+  }
+  async function search(state: SearchState, expanded: boolean) {
+    const { coverage } = state;
+    session.source = coverage.source;
+    coverage.pages++;
+    if (expanded) coverage.expanded = true;
+    const text = expanded ? policy.widerText : policy.exactText;
+    // Только исходная строка разрешает проверяемый переход DNS на точную карточку
+    const searchQuery: Query = { ...query, text, selection: expanded ? undefined : { kind: "product", models: [text] } };
+    const listing = await adapters[coverage.source].search(searchQuery, expanded ? 1 : coverage.pages, io);
+    coverage.checkedAt = listing.checkedAt;
+    coverage.reasons.push(...listing.reasons);
+    if (listing.stopped) { coverage.status = listing.status; stop(session, { status: "stopped", ...listing.stopped }); return; }
+    if (listing.status === "manual_check") {
+      coverage.status = listing.status;
+      stop(session, { status: "stopped", reason: "unsupported", evidence: listing.evidence });
+      return;
+    }
+    if (listing.status !== "candidates" && listing.status !== "empty") {
+      coverage.status = listing.status;
+      state.failed = failed = true;
+      return;
+    }
+    coverage.status = coverage.candidates || listing.offers.length ? "candidates" : "empty";
+    state.hasNext = listing.hasNextPage;
+    coverage.candidates += listing.offers.length;
+    for (const candidate of listing.offers) {
+      const key = offerKey(candidate);
+      if (state.seen.has(key)) {
+        coverage.reasons.push("Пропущено повторное предложение выдачи");
+        continue;
+      }
+      state.seen.add(key);
+      state.candidates.push(candidate);
+      if (candidate === listing.openedCard) {
+        state.opened.set(key, candidate);
+        coverage.checkedCards++;
+      }
+    }
+    state.groups = groupCandidates(query, state.candidates);
+    coverage.reasons.push(...state.groups.reasons);
+    if (coverage.pages === 2 && listing.hasNextPage) limit(state, "Следующая страница выдачи не проверена из-за общего лимита страниц");
+  }
+  async function cards(state: SearchState, phase: "exact" | "pack" | "brand") {
+    if (state.failed || stopped()) return;
+    session.source = state.coverage.source;
+    // Автоматически открытую DNS-карточку сохраняем независимо от её новой классификации
+    const candidates = phase === "exact" ? [...state.opened.values(), ...state.groups.exact] : state.groups[phase];
+    for (const candidate of candidates) {
+      const key = offerKey(candidate);
+      if (state.checked.has(key)) continue;
+      const opened = state.opened.get(key);
+      if (!opened && state.coverage.checkedCards >= 5) {
+        limit(state, "Подходящие кандидаты не проверены из-за общего лимита пяти карточек");
+        continue;
+      }
+      state.checked.add(key);
+      const outcome = await check(state.coverage.source, reference(candidate, query.city), candidate, opened);
+      if (outcome === "stopped") return;
+      if (outcome === "failed") { state.failed = failed = true; return; }
+      if (phase !== "exact" && exactAvailable()) return;
+    }
+  }
+  for (const state of states) {
+    await search(state, false);
+    if (stopped()) return;
+    await cards(state, "exact");
+    if (stopped()) return;
+  }
+  if (!failed && !exactAvailable()) {
+    for (const state of states) {
+      await cards(state, policy.allowPack ? "pack" : "brand");
+      if (stopped()) return;
+      if (failed || exactAvailable()) break;
+    }
+  }
+  const equivalent = policy.widerText.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase() === policy.exactText.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+  for (const state of states) {
+    if (state.failed) continue;
+    const expanded = !failed && !exactAvailable() && !topAvailable() && !equivalent;
+    if (!expanded && !state.hasNext) continue;
+    if (state.coverage.checkedCards >= 5) {
+      limit(state, "Второе чтение выдачи пропущено: исчерпан общий лимит пяти карточек");
+      continue;
+    }
+    if (expanded && state.hasNext) limit(state, "Расширенный запрос занял место второй страницы исходной выдачи");
+    await search(state, expanded);
+    if (stopped()) return;
+    await cards(state, "exact");
+    if (stopped()) return;
+  }
+  if (!failed && !exactAvailable()) {
+    for (const phase of ["pack", "brand"] as const) {
+      for (const state of states) {
+        await cards(state, phase);
+        if (stopped()) return;
+        if (failed || exactAvailable()) break;
+      }
+      if (failed || exactAvailable()) break;
+    }
+  }
+  for (const state of states) {
+    if (failed) state.coverage.reasons.push("Автоматический этап замен ограничен сбоем источника, отсутствие товара не доказано");
+    if (state.coverage.limited) state.coverage.reasons.push("Проверено не более двух страниц и пяти разных карточек, это не минимум всего рынка");
+  }
+}
+
 export async function prepareShopping(tool: Tool): Promise<BrowserFailure | { status: "prepared"; run: (tool: Tool, query: Query) => Promise<ShoppingResult | BrowserFailure> }> {
   const checked = await checkBrowser(tool);
   if ("status" in checked) return checked;
@@ -285,7 +412,8 @@ async function executeShopping(tool: Tool, query: Query, binding?: BrowserBindin
       return read as PageResult<T>;
     },
   };
-  void collect(session, io, query).catch(() => {
+  const collectOffers = query.alternatives ? collectAlternatives : collect;
+  void collectOffers(session, io, query).catch(() => {
     stop(session, { status: "stopped", reason: "uncertain_outcome", evidence: [] });
   }).finally(() => {
     sessions.delete(tool);

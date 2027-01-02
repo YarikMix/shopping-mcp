@@ -359,6 +359,8 @@ function checkTechnical(query: Query, offer: Offer): "match" | "unknown" | "mism
   // Сертификат проверяется отдельно по конкретной модели, не наследуется из исходного запроса
   return unknown ? "unknown" : "match";
 }
+const flavors = [["ваниль", "vanilla"], ["карамель", "caramel"], ["шоколад", "chocolate"], ["клубника", "strawberry"], ["мята", "mint"], ["вишня", "cherry"], ["кокос", "coconut"], ["банан", "banana"], ["малина", "raspberry"], ["лимон", "lemon"]];
+
 export function classifyProduct(query: Query, offer: Offer): ProductMatch {
   const evidence: Evidence[] = [];
   const result = (kind: "unknown" | "excluded"): ProductMatch => ({ kind, evidence });
@@ -389,6 +391,11 @@ export function classifyProduct(query: Query, offer: Offer): ProductMatch {
     const term = normalized(wanted);
     if (title.includes(`${term}-`) || title.includes(`-${term}`)) return "mismatch";
     if (values.some(item => normalized(item.value) !== normalized(wanted))) return "mismatch";
+    if (["вкус", "flavor", "flavour"].includes(normalized(field))) {
+      // Известный другой вкус — конфликт, отсутствие вкуса допускает уточнение карточки
+      const wantedFlavor = flavors.find(words => words.includes(term));
+      if (wantedFlavor && flavors.some(words => words !== wantedFlavor && words.some(word => phrase(title, word)))) return "mismatch";
+    }
     if (phrase(title, wanted)) { add(field, wanted); positive = true; return "match"; }
     if (values.length) { evidence.push(...values); positive = true; return "match"; }
     return "unknown";

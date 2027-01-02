@@ -1,7 +1,16 @@
 import type { Connector, Evidence, Offer, Query, RegistryProof, VerifiedOffer } from "./types.ts";
 import { readAddress } from "./http.ts";
 import { checkRequirement, checkSelection, classifyProduct, parseLengthMm } from "./selection.ts";
-import { sameOffer } from "./compare.ts";
+
+export function matchesListing(listing: Offer, card: Offer): boolean {
+  // Обогащение допустимо только для той же ссылки, SKU и продавца
+  for (const field of ["source", "url", "productId", "sku"] as const) if (!listing[field] || listing[field] !== card[field]) return false;
+  if (listing.source !== "dns" && (!listing.sellerId || listing.sellerId !== card.sellerId)) return false;
+  for (const field of ["model", "manufacturer", "article", "variant", "sellerId", "offerId"] as const) {
+    if (listing[field] !== null && listing[field] !== card[field]) return false;
+  }
+  return true;
+}
 
 const normalized = (value: string) => value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
 function connector(value: string): Connector | null {
@@ -193,11 +202,12 @@ export function verifyProduct(query: Query, listing: Offer, card: Offer, proof: 
     card = { ...card, evidence: [...card.evidence, ...match.evidence] };
   }
   const result = verify(checkedQuery, listing, card, proof);
-  const identity = sameOffer(listing, card);
-  if (identity === false || listing.url !== card.url) {
+  const changedIdentity = (["source", "url", "productId", "sku", "model", "manufacturer", "article", "variant", "sellerId", "offerId"] as const)
+    .some(field => listing[field] !== null && card[field] !== null && listing[field] !== card[field]);
+  if (changedIdentity) {
     result.status = "rejected";
     result.reasons.push("Не подходит: изменилась идентичность предложения");
-  } else if (identity === null) {
+  } else if (!matchesListing(listing, card)) {
     if (result.status === "confirmed") result.status = "insufficient_data";
     result.reasons.push("Не подтверждено: полная идентичность предложения");
   }

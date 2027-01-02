@@ -217,6 +217,7 @@ export type SourceCoverage = {
   candidates: number;
   checkedCards: number;
   limited: boolean;
+  expanded?: boolean;
   reasons: string[];
   checkedAt: string;
 };
