@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import type { Listing, PageIdentity, PageRead, PublicRead, Tool } from "../src/types.ts";
+import { checkBrowser, readPage as readPreparedPage } from "../src/browser.ts";
 
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
@@ -163,6 +164,28 @@ function native(options: Options = {}) {
   };
   return { tool, calls, wasEvaluated: () => evaluated };
 }
+for (const stamp of [
+  { upstreamVersion: "1.17.0", pluginVersion: "1.17.0-y.aaaaaaa" },
+  { upstreamVersion: "1.17.12", pluginVersion: "1.17.12-y.aaaaaaa" },
+]) test(`подготовленная привязка использует общий транспорт ${stamp.upstreamVersion}`, async () => {
+  const f = native({ temporary: true, releaseStamp: stamp });
+  const checked = await checkBrowser(f.tool);
+  expect(checked).toEqual({ generation: "generation-a", release: { ...stamp, sourceCommit: "a".repeat(40), buildKind: "release" } });
+  if ("status" in checked) return;
+  expect((await readPreparedPage(f.tool, { ...pageRequest, identity: undefined }, checked)).status).toBe("ok");
+  expect(f.calls.filter(call => call.name.endsWith("new_page"))).toHaveLength(1);
+});
+for (const stamp of [
+  { upstreamVersion: "1.16.9", pluginVersion: "1.16.9-y.aaaaaaa" },
+  { upstreamVersion: "2.17.0", pluginVersion: "2.17.0-y.aaaaaaa" },
+  { upstreamVersion: "1.17.0", pluginVersion: "1.17.0-y.bbbbbbb" },
+]) test(`подготовка ограничена согласованным 1.17.x: ${stamp.pluginVersion}`, async () => {
+  const f = native({ releaseStamp: stamp });
+  const result = await checkBrowser(f.tool);
+  expect(result).toMatchObject({ status: "stopped", reason: "unsupported" });
+  expect("diagnostics" in result && result.diagnostics).toContainEqual({ field: "browser_diagnostic", value: "guard:get_server_version:invalid_release" });
+  expect(f.calls.map(call => call.name)).toEqual([names[0]]);
+});
 async function browser() {
   expect(await Bun.file(new URL("../src/browser.ts", import.meta.url)).exists(), "Нужен модуль нативного чтения").toBe(true);
   return import("../src/browser.ts");
@@ -208,7 +231,7 @@ test("captcha: оставляет временную вкладку и возо�
   expect(fixture.calls.filter(call => call.name.endsWith("close_page"))).toHaveLength(0);
   if (result.status === "paused") {
     expect(result.paused.identity).toEqual(identity);
-    expect(await resumePage(native({ replaced: true }).tool, result.paused)).toEqual({ status: "stopped", reason: "target_lost", evidence: [] });
+    expect(await resumePage(native({ replaced: true }).tool, result.paused)).toMatchObject({ status: "stopped", reason: "target_lost" });
     expect((await resumePage(native().tool, result.paused)).status).toBe("ok");
   }
 });
@@ -230,7 +253,7 @@ test("штатный многочастный текст evaluate_script раз�
 test("потеря владения временной вкладкой не даёт закрыть её", async () => {
   const { readPage } = await browser();
   const fixture = native({ temporary: true, afterForeign: true });
-  expect(await readPage(fixture.tool, { ...pageRequest, identity: undefined })).toEqual({ status: "stopped", reason: "ownership_lost", evidence: [] });
+  expect(await readPage(fixture.tool, { ...pageRequest, identity: undefined })).toMatchObject({ status: "stopped", reason: "ownership_lost" });
   expect(fixture.calls.filter(call => call.name.endsWith("close_page"))).toHaveLength(0);
 });
 
@@ -403,14 +426,22 @@ for (const [code, reason] of nativeFailures) for (const marker of ["isError", "h
   const { readPage } = await browser();
   const fixture = failedNative(code, marker);
   const result = await readPage(fixture.tool, pageRequest);
-  expect(result).toMatchObject({ status: "stopped", reason, evidence: [{ field: "browser_operation", value: `list_pages: ${code}`, url: request.url }] });
+  expect(result).toMatchObject({ status: "stopped", reason });
+  if (result.status === "stopped") {
+    expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_operation", value: `list_pages: ${code}`, url: request.url }));
+    expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: `response:list_pages:${code}` }));
+  }
   expect(JSON.stringify(result)).not.toContain("secret-fixture");
   expect(fixture.calls.map(call => call.name)).toEqual([names[0], names[1]]);
 });
-for (const code of [undefined, null, 42, {}, ["PERMISSION_DENIED"], "PERMISSION_DENIED cookie=secret-fixture", "TOKEN_SECRET_FIXTURE_ABCDEF", "toString"]) test(`неизвестный код не отражается: ${JSON.stringify(code)}`, async () => {
+for (const code of [undefined, null, 42, {}, ["PERMISSION_DENIED"], "PERMISSION_DENIED cookie=secret-fixture", "TOKEN_SECRET_FIXTURE_ABCDEF", "toString", "constructor"]) test(`неизвестный код не отражается: ${JSON.stringify(code)}`, async () => {
   const { readPage } = await browser();
   const result = await readPage(failedNative(code, "hasError").tool, pageRequest);
-  expect(result).toMatchObject({ status: "stopped", reason: "uncertain_outcome", evidence: [{ field: "browser_operation", value: "list_pages: unknown", url: request.url }] });
+  expect(result).toMatchObject({ status: "stopped", reason: "uncertain_outcome" });
+  if (result.status === "stopped") {
+    expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_operation", value: "list_pages: unknown", url: request.url }));
+    expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: code === undefined ? "response:list_pages:missing_code" : "response:list_pages:unknown_code" }));
+  }
   expect(JSON.stringify(result)).not.toMatch(/secret-fixture|TOKEN_SECRET|toString/);
 });
 for (const [guard, reason] of [["generation", "generation_changed"], ["reconnected", "generation_changed"], ["grants", "permission_lost"], ["unsupported", "unsupported"]] as const) test(`ошибка не обходит защиту ${guard}`, async () => {
@@ -429,6 +460,158 @@ test("AbortError остаётся отменой без повтора", async (
   const result = await readPage(fixture.tool, pageRequest);
   expect(result).toMatchObject({ status: "stopped", reason: "cancelled" });
   expect(JSON.stringify(result)).not.toContain("secret-fixture");
+});
+for (const [options, expected] of [
+  [{ origin: "https://example.org/secret-fixture" }, "guard:list_pages:origin_changed"],
+  [{ generationChange: true }, "guard:list_pages:generation_changed"],
+  [{ replaced: true }, "guard:list_pages:target_lost"],
+  [{ noGrant: true }, "guard:get_server_version:missing_grant"],
+  [{ foreign: true }, "guard:list_pages:ownership_lost"],
+  [{ dialog: true }, "guard:list_pages:dialog"],
+  [{ throws: true }, "call:get_server_version:exception"],
+  [{ changedDocument: true }, "guard:take_snapshot:document_changed"],
+  [{ evalOrigin: "https://example.org/secret-fixture" }, "guard:evaluate_script:origin_changed"],
+  [{ releaseChange: true }, "guard:get_server_version:release_changed"],
+  [{ releaseStamp: { buildKind: "secret-fixture" } }, "guard:get_server_version:invalid_release"],
+  [{ initialPages: {} }, "response:list_pages:malformed_response"],
+  [{ envelope: "direct" }, "response:get_server_version:malformed_response"],
+  [{ status: "dialog" }, "guard:evaluate_script:dialog"],
+] as [Options, string][]) test(`диагностика сохраняет локальную причину ${expected}`, async () => {
+  const { readPage } = await browser();
+  const fixture = native(options);
+  const result = await readPage(fixture.tool, pageRequest);
+  expect(result.status).toBe("stopped");
+  if (result.status !== "stopped") return;
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: expected, url: request.url }));
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(fixture.calls.filter(call => /new_page|close_page/.test(call.name))).toEqual([]);
+});
+for (const [kind, expected] of [
+  ["abort", "call:list_pages:cancelled"],
+  ["exception", "call:list_pages:exception"],
+  ["missing_function", "guard:get_server_version:missing_function"],
+  ["reconnect", "guard:list_pages:reconnected"],
+  ["meta", "response:list_pages:malformed_response"],
+  ["grants", "guard:list_pages:invalid_grants"],
+  ["snapshot_dialog", "guard:take_snapshot:dialog"],
+  ["snapshot_url", "guard:take_snapshot:snapshot_url_mismatch"],
+  ["first_url", "guard:list_pages:first_url_rejected"],
+  ["href", "guard:list_pages:href_changed"],
+  ["decode", "guard:evaluate_script:decode_failed"],
+  ["raw", "response:evaluate_script:extraction_failed"],
+] as const) test(`диагностика не раскрывает повреждённые данные ${kind}`, async () => {
+  const { readPage } = await browser();
+  const f = native();
+  for (const short of ["list_pages", "take_snapshot", "evaluate_script"] as const) {
+    const key = `mcp__chrome_devtools_${short}`;
+    const original = f.tool[key];
+    f.tool[key] = async args => {
+      if (short === "list_pages" && kind === "abort") throw new DOMException("secret-fixture", "AbortError");
+      if (short === "list_pages" && kind === "exception") { const error = new Error("secret-fixture"); error.name = "secret-fixture"; throw error; }
+      const result = await original(args) as { details: { structuredContent: Record<string, any>; rawContent: unknown } };
+      const data = result.details.structuredContent;
+      if (short === "list_pages") {
+        if (kind === "reconnect") data.reconnected = true;
+        if (kind === "meta") data.agentBrowser = "secret-fixture";
+        if (kind === "grants") data.agentBrowser.tools = ["secret-fixture", 42];
+        if (kind === "first_url" || (kind === "href" && f.wasEvaluated())) data.pages[0].url = "https://www.ozon.ru/product/secret-fixture-999/";
+      }
+      if (short === "take_snapshot") {
+        if (kind === "snapshot_dialog") data.snapshot.children = [{ role: "dialog", id: "secret-fixture" }];
+        if (kind === "snapshot_url") data.snapshot.url = "https://www.ozon.ru/product/secret-fixture-999/";
+      }
+      if (short === "evaluate_script" && kind === "raw") result.details.rawContent = "secret-fixture";
+      return result;
+    };
+  }
+  if (kind === "missing_function") delete f.tool.mcp__chrome_devtools_evaluate_script;
+  const result = await readPage(f.tool, { ...pageRequest, decode: kind === "decode" ? () => { throw new Error("secret-fixture"); } : pageRequest.decode });
+  expect(result.status).toBe("stopped");
+  if (result.status !== "stopped") return;
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: expected }));
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(f.calls.filter(call => /new_page|close_page/.test(call.name))).toEqual([]);
+  expect(f.calls.filter(call => call.name.endsWith("evaluate_script")).length).toBeLessThanOrEqual(1);
+});
+test("отказ версии и отсутствующий grant сохраняют обе причины и реальную операцию", async () => {
+  const { readPage } = await browser();
+  const f = native({ noGrant: true });
+  const version = f.tool.mcp__chrome_devtools_get_server_version;
+  f.tool.mcp__chrome_devtools_get_server_version = async args => {
+    const result = await version(args) as { details: { structuredContent: Record<string, unknown> } };
+    Object.assign(result.details.structuredContent, { errorCode: "PERMISSION_DENIED", diagnostic: { stage: "secret-fixture", message: "secret-fixture" }, errorMessage: "secret-fixture" });
+    return result;
+  };
+  const result = await readPage(f.tool, pageRequest);
+  expect(result).toMatchObject({ status: "stopped", reason: "permission_lost" });
+  if (result.status !== "stopped") return;
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_operation", value: "get_server_version: PERMISSION_DENIED" }));
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: "response:get_server_version:PERMISSION_DENIED" }));
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: "guard:get_server_version:missing_grant" }));
+  expect(result.evidence.find(item => item.field === "browser_requirement")?.value).toContain("evaluate_script");
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(f.calls.map(call => call.name)).toEqual([names[0]]);
+});
+for (const [createdPage, expected] of [
+  [{ id: 91, targetId: "secret-fixture" }, "reported"],
+  [{ id: -1, targetId: "secret-fixture" }, "unknown"],
+  [{ id: 91, targetId: "secret-fixture invalid" }, "unknown"],
+  [undefined, "unknown"],
+] as const) test(`ошибка создания сообщает только наличие корректной подсказки ${expected}`, async () => {
+  const { readPage } = await browser();
+  const f = native({ temporary: true });
+  const create = f.tool.mcp__chrome_devtools_new_page;
+  f.tool.mcp__chrome_devtools_new_page = async args => {
+    const result = await create(args) as { details: { structuredContent: Record<string, unknown>; rawContent?: unknown } };
+    Object.assign(result.details.structuredContent, { errorCode: "BROWSER_CALL_UNCERTAIN", createdPage, diagnostic: { stage: "constructor", message: "secret-fixture" }, errorMessage: "secret-fixture" });
+    result.details.rawContent = "secret-fixture";
+    return result;
+  };
+  const result = await readPage(f.tool, { ...pageRequest, identity: undefined });
+  expect(result).toMatchObject({ status: "stopped", reason: "uncertain_outcome" });
+  if (result.status !== "stopped") return;
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_created", value: expected }));
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(f.calls.map(call => call.name.replace("mcp__chrome_devtools_", "")).filter(name => ["new_page", "close_page"].includes(name))).toEqual(["new_page"]);
+});
+for (const [mode, expected] of [["exception", "unknown"], ["envelope", "unknown"], ["metadata", "reported"]] as const) test(`ошибка создания до подтверждения ответа ${mode} не разрешает повтор или закрытие`, async () => {
+  const { readPage } = await browser();
+  const f = native({ temporary: true });
+  const create = f.tool.mcp__chrome_devtools_new_page;
+  f.tool.mcp__chrome_devtools_new_page = async args => {
+    const result = await create(args) as { details: { structuredContent: Record<string, unknown> } };
+    if (mode === "exception") throw new Error("secret-fixture");
+    if (mode === "envelope") return { secret: "secret-fixture" };
+    result.details.structuredContent.agentBrowser = "secret-fixture";
+    result.details.structuredContent.createdPage = { id: 91, targetId: "secret-fixture" };
+    return result;
+  };
+  const result = await readPage(f.tool, { ...pageRequest, identity: undefined });
+  expect(result.status).toBe("stopped");
+  if (result.status !== "stopped") return;
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_created", value: expected }));
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(f.calls.map(call => call.name.replace("mcp__chrome_devtools_", ""))).toEqual(["get_server_version", "list_pages", "new_page"]);
+});
+for (const [stage, expected] of [
+  ["setup", "setup"], ["admission", "admission"], ["queue", "queue"], ["availability", "availability"],
+  ["validation", "validation"], ["response", "response"], ["tool", "tool"],
+  ["constructor", "unknown"], ["navigation", "unknown"], ["response:secret-fixture", "unknown"], [42, "unknown"],
+] as const) test(`стадия протокола ограничена конечным списком ${stage}`, async () => {
+  const { readPage } = await browser();
+  const f = failedNative("BROWSER_CALL_UNCERTAIN", "hasError");
+  const list = f.tool.mcp__chrome_devtools_list_pages;
+  f.tool.mcp__chrome_devtools_list_pages = async args => {
+    const result = await list(args) as { details: { structuredContent: Record<string, unknown> } };
+    result.details.structuredContent.diagnostic = { stage, message: "secret-fixture" };
+    return result;
+  };
+  const result = await readPage(f.tool, pageRequest);
+  expect(result.status).toBe("stopped");
+  if (result.status !== "stopped") return;
+  expect(result.evidence).toContainEqual(expect.objectContaining({ field: "browser_stage", value: expected }));
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+  expect(f.calls.map(call => call.name)).toEqual([names[0], names[1]]);
 });
 const arrivals = [
   ["dns", "search", "https://www.dns-shop.ru/search/?q=cable&p=1", "https://www.dns-shop.ru/search/?q=cable&category=0123456789abcdef"],

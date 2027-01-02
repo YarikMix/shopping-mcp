@@ -1,4 +1,5 @@
-import { readPage, resumePage } from "./browser.ts";
+import { checkBrowser, readPage, resumePage } from "./browser.ts";
+import type { BrowserBinding, BrowserFailure } from "./browser.ts";
 import { readAddress, readPublic } from "./http.ts";
 import { compare } from "./compare.ts";
 import { validSelection, selectCandidates } from "./selection.ts";
@@ -63,6 +64,7 @@ type Session = {
   paused?: PausedPage;
   release?: (result: PageResult) => void;
   continuing: boolean;
+  binding?: BrowserBinding;
 };
 // tool принадлежит текущему диалогу, сырое состояние не попадает в ShoppingResult
 const sessions = new WeakMap<Tool, Session>();
@@ -226,7 +228,24 @@ async function collect(session: Session, io: ShoppingIO, query: Query) {
     if (coverage.limited) coverage.reasons.push("Проверено не более двух страниц и пяти разных карточек, это не минимум всего рынка");
   }
 }
+export async function prepareShopping(tool: Tool): Promise<BrowserFailure | { status: "prepared"; run: (tool: Tool, query: Query) => Promise<ShoppingResult | BrowserFailure> }> {
+  const checked = await checkBrowser(tool);
+  if ("status" in checked) return checked;
+  // Замыкание не удерживает первый tool, функции, права или сырой ответ
+  return preparedRun(checked);
+}
+function preparedRun(binding: BrowserBinding): { status: "prepared"; run: (tool: Tool, query: Query) => Promise<ShoppingResult | BrowserFailure> } {
+  let used = false;
+  return { status: "prepared", async run(tool, query) {
+    if (used) return { status: "stopped", reason: "unsupported", diagnostics: [{ field: "browser_diagnostic", value: "guard:none:preparation_used" }] };
+    used = true;
+    return executeShopping(tool, query, binding);
+  } };
+}
 export async function runShopping(tool: Tool, query: Query): Promise<ShoppingResult> {
+  return executeShopping(tool, query) as Promise<ShoppingResult>;
+}
+async function executeShopping(tool: Tool, query: Query, binding?: BrowserBinding): Promise<ShoppingResult | BrowserFailure> {
   if (!validQuery(query)) return { query: { text: "", city: "", requirements: [] }, comparison: compare([]), coverage: [], state: "stopped", pause: null, stop: { reason: "unsupported", evidence: [] } };
   const active = sessions.get(tool);
   if (active) return active.paused ? snapshot(active) : active.output;
@@ -236,13 +255,23 @@ export async function runShopping(tool: Tool, query: Query): Promise<ShoppingRes
   const result: ShoppingResult = { query, comparison: compare([]), coverage: selected.map(source => ({ source, status: "technical_error", pages: 0, candidates: 0, checkedCards: 0, limited: false, reasons: ["Источник ещё не проверен"], checkedAt: new Date().toISOString() })), state: "complete", pause: null, stop: null };
   if (!selected.length) return { ...result, state: "stopped", stop: { reason: "unsupported", evidence: [] } };
   const { promise: output, resolve: notify } = Promise.withResolvers<ShoppingResult>();
-  const session: Session = { result, offers: [], notify, output, continuing: false };
+  const session: Session = { result, offers: [], notify, output, continuing: false, binding };
   sessions.set(tool, session);
+  if (binding && query.city.trim()) {
+    const checked = await checkBrowser(tool, binding);
+    if ("status" in checked) {
+      result.state = "stopped";
+      result.stop = { reason: checked.reason, evidence: [] };
+      sessions.delete(tool);
+      session.notify(snapshot(session));
+      return checked;
+    }
+  }
   const io: ShoppingIO = {
     readPublic,
-    resumePage: paused => resumePage(tool, paused),
+    resumePage: paused => resumePage(tool, paused, binding),
     async readPage<T extends PageData>(request: PageRead<T>): Promise<PageResult<T>> {
-      let read: PageResult = await readPage(tool, request);
+      let read: PageResult = await readPage(tool, request, binding);
       while (read.status === "paused") {
         pauseResult(session, read.paused);
         const continuation = Promise.withResolvers<PageResult>();
@@ -277,6 +306,6 @@ export async function resumeShopping(tool: Tool, decision: "continue" | "cancel"
   session.paused = undefined;
   session.release = undefined;
   if (decision === "cancel") release({ status: "stopped", reason: "cancelled", evidence: [] });
-  else release(await resumePage(tool, paused));
+  else release(await resumePage(tool, paused, session.binding));
   return output;
 }

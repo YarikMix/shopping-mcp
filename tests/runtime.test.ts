@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { Query, Tool } from "../src/types.ts";
-import { runShopping, resumeShopping } from "../src/runtime.ts";
+import { runShopping, resumeShopping, prepareShopping } from "../src/runtime.ts";
 let savedFetch: typeof fetch;
 let unexpectedReads = 0;
 beforeEach(() => {
@@ -108,6 +108,202 @@ function boundary(options: { captcha?: boolean; city?: string; seller?: string |
   }]));
   return { tool, events, pages, clear: () => { captcha = false; options.pauseCard = undefined; } };
 }
+// Граница меняет снимок каждой фазы, сохраняя настоящий адаптер и извлечение
+function preparedBoundary(cold = true, captcha = false) {
+  const b = boundary({ captcha });
+  let versions = 0;
+  let generation = "g";
+  let change: (data: Record<string, any>, name: string, phase: number) => void = () => {};
+  for (const [key, original] of Object.entries(b.tool)) b.tool[key] = async args => {
+    const name = key.replace("mcp__chrome_devtools_", "");
+    if (name === "get_server_version") versions++;
+    const result = await original(args) as { details: { structuredContent: Record<string, any> } };
+    const data = result.details.structuredContent;
+    data.agentBrowser.generation = generation;
+    if (name === "get_server_version") Object.assign(data, { upstreamVersion: "1.17.0", pluginVersion: "1.17.0-y.aaaaaaa" });
+    if (cold && versions === 1) data.agentBrowser.tools = ["mcp__chrome_devtools_get_server_version"];
+    change(data, name, versions);
+    return result;
+  };
+  return { ...b, generation: (value: string) => { generation = value; }, change: (fn: typeof change) => { change = fn; } };
+}
+const preparedDirect: Query = { url: "https://www.ozon.ru/product/cable-123/", city: "Москва", requirements: [] };
+for (const cold of [true, false]) test(`подготовка ${cold ? "холодная" : "тёплая"} использует свежий tool и только версию до run`, async () => {
+  const b = preparedBoundary(cold);
+  const prepared = await prepareShopping(b.tool);
+  expect(prepared.status).toBe("prepared");
+  expect(b.events).toEqual(["get_server_version"]);
+  if (prepared.status !== "prepared") return;
+  const current = { ...b.tool };
+  for (const key of Object.keys(b.tool)) b.tool[key] = async () => { throw new Error("Первый tool больше не доступен"); };
+  const result = await prepared.run(current, preparedDirect);
+  expect("state" in result && result.state).toBe("complete");
+  expect("comparison" in result && result.comparison.available[0]?.offer.sku).toBe("123");
+  expect(b.events.slice(0, 3)).toEqual(["get_server_version", "get_server_version", "list_pages"]);
+});
+for (const phase of [1, 2]) for (const kind of ["denied", "cancelled", "grants", "missing_grant", "release", "reconnect", "generation", "malformed", "exception", "abort", "function", "background", "mine", "pages"] as const) {
+  if (phase === 1 && ["generation", "function", "background", "mine", "pages"].includes(kind)) continue;
+  test(`подготовленный запуск останавливается: фаза ${phase}, ${kind}`, async () => {
+    const b = preparedBoundary();
+    b.change((data, name, current) => {
+      if (current !== phase) return;
+      if (name === "get_server_version") {
+        if (kind === "denied") { data.errorCode = "PERMISSION_DENIED"; data.agentBrowser.tools = []; }
+        if (kind === "cancelled") data.errorCode = "CANCELLED";
+        if (kind === "grants") data.agentBrowser.tools = [42, "secret-fixture"];
+        if (kind === "missing_grant") data.agentBrowser.tools = phase === 2 ? data.agentBrowser.tools.filter((name: string) => !name.endsWith("evaluate_script")) : [];
+        if (kind === "release") { data.upstreamVersion = "1.18.0"; data.pluginVersion = "1.18.0-y.aaaaaaa"; }
+        if (kind === "reconnect") data.reconnected = true;
+        if (kind === "generation") data.agentBrowser.generation = "secret-fixture";
+        if (kind === "malformed") data.agentBrowser = null;
+        if (kind === "exception") throw new Error("secret-fixture");
+        if (kind === "abort") throw new DOMException("secret-fixture", "AbortError");
+        if (kind === "background") data.agentBrowser.background = false;
+      }
+      if (name === "list_pages" && kind === "mine") data.errorCode = "PERMISSION_DENIED";
+      if (name === "list_pages" && kind === "pages") data.pages = null;
+      data.message = "secret-fixture";
+    });
+    const prepared = await prepareShopping(b.tool);
+    let result = prepared;
+    if (phase === 2) {
+      expect(prepared.status).toBe("prepared");
+      if (prepared.status !== "prepared") return;
+      const current = { ...b.tool };
+      if (kind === "function") delete current.mcp__chrome_devtools_evaluate_script;
+      result = await prepared.run(current, preparedDirect) as typeof result;
+    }
+    expect(result.status).toBe("stopped");
+    if (phase === 2 && (kind === "function" || kind === "missing_grant")) {
+      expect("diagnostics" in result && result.diagnostics).toContainEqual({ field: "browser_diagnostic", value: `guard:get_server_version:${kind === "function" ? "missing_function" : "missing_grant"}` });
+      const requirement = "diagnostics" in result && result.diagnostics.find(item => item.field === "browser_requirement");
+      expect(requirement).toMatchObject({ field: "browser_requirement", value: expect.stringMatching(/^evaluate_script: /) });
+      expect(requirement && Object.keys(requirement).sort()).toEqual(["field", "value"]);
+      expect(JSON.stringify(result)).not.toContain("https://");
+      expect(b.events).toEqual(["get_server_version", "get_server_version"]);
+    }
+    if (kind === "denied" || kind === "mine") expect("reason" in result && result.reason).toBe("denied");
+    if (kind === "cancelled" || kind === "abort") expect("reason" in result && result.reason).toBe("cancelled");
+    expect(JSON.stringify(result)).not.toContain("secret-fixture");
+    expect(b.events).not.toContain("new_page");
+  });
+}
+for (const captcha of [false, true]) test(`подготовка одноразовая при конкурентном повторе и паузе=${captcha}`, async () => {
+  const b = preparedBoundary(true, captcha);
+  const p = await prepareShopping(b.tool);
+  if (p.status !== "prepared") throw new Error("Нет подготовки");
+  const first = p.run(b.tool, preparedDirect);
+  expect(await p.run(b.tool, preparedDirect)).toMatchObject({ status: "stopped", diagnostics: [{ field: "browser_diagnostic", value: "guard:none:preparation_used" }] });
+  const result = await first;
+  expect("state" in result && result.state).toBe(captcha ? "paused" : "complete");
+  const before = [...b.events];
+  expect(await p.run(b.tool, preparedDirect)).toMatchObject({ status: "stopped" });
+  expect(b.events).toEqual(before);
+  if (captcha) { b.clear(); expect((await resumeShopping(b.tool, "continue"))?.state).toBe("complete"); }
+  expect(b.events.filter(name => name === "new_page")).toHaveLength(1);
+});
+test("привязка поколения сохраняется между mine и браузером после HTTP", async () => {
+  const b = preparedBoundary();
+  const p = await prepareShopping(b.tool);
+  if (p.status !== "prepared") throw new Error("Нет подготовки");
+  globalThis.fetch = (async () => {
+    expect(b.events.slice(0, 3)).toEqual(["get_server_version", "get_server_version", "list_pages"]);
+    b.generation("changed");
+    return new Response("{}");
+  }) as typeof fetch;
+  const result = await p.run(b.tool, { ...query, sources: ["ozon"] });
+  expect("stop" in result && result.stop?.reason).toBe("generation_changed");
+  expect("stop" in result && result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: "guard:get_server_version:generation_changed" }));
+  expect(b.events).not.toContain("new_page");
+});
+for (const city of ["", "Москва"]) test(`проверка запроса до новой версии, город=${city}`, async () => {
+  const b = preparedBoundary();
+  const p = await prepareShopping(b.tool);
+  if (p.status !== "prepared") throw new Error("Нет подготовки");
+  const result = await p.run(b.tool, city ? { ...query, city, token: "secret-fixture" } as Query : { ...query, city });
+  expect(b.events).toEqual(["get_server_version"]);
+  expect(JSON.stringify(result)).not.toContain("secret-fixture");
+});
+for (const pages of [undefined, []]) test(`подготовленный mine принимает пустой ответ pages=${String(pages)}`, async () => {
+  const b = preparedBoundary();
+  b.change((data, name, phase) => { if (phase === 2 && name === "list_pages") data.pages = pages; });
+  const p = await prepareShopping(b.tool);
+  if (p.status !== "prepared") throw new Error("Нет подготовки");
+  const result = await withPublic(() => p.run(b.tool, { ...query, sources: ["ozon"] }));
+  expect("state" in result && result.state).toBe("complete");
+  expect("coverage" in result && result.coverage[0]?.status).toBe("empty");
+  expect(b.events).toEqual(["get_server_version", "get_server_version", "list_pages"]);
+});
+for (const field of ["upstreamVersion", "pluginVersion", "sourceCommit", "buildKind"] as const) test(`подготовка не наследует изменённое поле выпуска ${field}`, async () => {
+  const b = preparedBoundary();
+  const p = await prepareShopping(b.tool);
+  if (p.status !== "prepared") throw new Error("Нет подготовки");
+  b.change((data, name) => {
+    if (name !== "get_server_version") return;
+    if (field === "upstreamVersion") Object.assign(data, { upstreamVersion: "1.17.1", pluginVersion: "1.17.1-y.aaaaaaa" });
+    if (field === "pluginVersion") data.pluginVersion = "1.17.0-y.bbbbbbb";
+    if (field === "sourceCommit") Object.assign(data, { sourceCommit: "b".repeat(40), pluginVersion: "1.17.0-y.bbbbbbb" });
+    if (field === "buildKind") data.buildKind = "development";
+  });
+  expect(await p.run(b.tool, preparedDirect)).toMatchObject({ status: "stopped", reason: "unsupported" });
+  expect(b.events).toEqual(["get_server_version", "get_server_version"]);
+});
+for (const change of ["release", "generation", "grant"] as const) test(`пауза сохраняет привязку и свежие проверки: ${change}`, async () => {
+  const b = preparedBoundary(true, true);
+  const p = await prepareShopping(b.tool);
+  if (p.status !== "prepared") throw new Error("Нет подготовки");
+  expect(await p.run(b.tool, preparedDirect)).toMatchObject({ state: "paused" });
+  b.clear();
+  const before = b.events.filter(name => name === "evaluate_script").length;
+  if (change === "generation") b.generation("changed");
+  b.change((data, name) => {
+    if (name !== "get_server_version") return;
+    if (change === "release") Object.assign(data, { upstreamVersion: "1.17.1", pluginVersion: "1.17.1-y.aaaaaaa" });
+    if (change === "grant") data.agentBrowser.tools = [];
+  });
+  const result = await resumeShopping(b.tool, "continue");
+  expect(result?.state).toBe("stopped");
+  let expectedReason = "unsupported";
+  if (change === "generation") expectedReason = "generation_changed";
+  if (change === "grant") expectedReason = "permission_lost";
+  expect(result?.stop?.reason).toBe(expectedReason);
+  expect(result?.stop?.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic" }));
+  expect(b.events.filter(name => name === "evaluate_script")).toHaveLength(before);
+  expect(b.events.filter(name => name === "new_page")).toHaveLength(1);
+  expect(b.pages.size).toBe(1);
+});
+test("подготовленный run сохраняет защиту уже активного прохода до нового I/O", async () => {
+  const b = preparedBoundary(true, true);
+  const p = await prepareShopping(b.tool);
+  if (p.status !== "prepared") throw new Error("Нет подготовки");
+  expect((await runShopping(b.tool, preparedDirect)).state).toBe("paused");
+  const before = [...b.events];
+  expect(await p.run(b.tool, preparedDirect)).toMatchObject({ state: "paused" });
+  expect(b.events).toEqual(before);
+  await resumeShopping(b.tool, "cancel");
+});
+test("смена выпуска во время HTTP сохраняет ShoppingResult evidence до создания вкладки", async () => {
+  const b = preparedBoundary();
+  const p = await prepareShopping(b.tool);
+  if (p.status !== "prepared") throw new Error("Нет подготовки");
+  globalThis.fetch = (async () => {
+    b.change((data, name) => { if (name === "get_server_version") Object.assign(data, { upstreamVersion: "1.17.1", pluginVersion: "1.17.1-y.aaaaaaa" }); });
+    return new Response("{}");
+  }) as typeof fetch;
+  const result = await p.run(b.tool, { ...query, sources: ["ozon"] });
+  expect("stop" in result && result.stop?.reason).toBe("unsupported");
+  expect("stop" in result && result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: "guard:get_server_version:release_changed" }));
+  expect(b.events).not.toContain("new_page");
+});
+test("подготовка без функции версии останавливается без вызовов", async () => {
+  const b = preparedBoundary();
+  delete b.tool.mcp__chrome_devtools_get_server_version;
+  const result = await prepareShopping(b.tool);
+  expect(result).toMatchObject({ status: "stopped", reason: "unsupported" });
+  expect("diagnostics" in result && result.diagnostics).toContainEqual({ field: "browser_diagnostic", value: "guard:none:missing_function" });
+  expect("diagnostics" in result && result.diagnostics).toContainEqual({ field: "browser_requirement", value: expect.stringMatching(/^get_server_version: /) });
+  expect(b.events).toEqual([]);
+});
 const dnsLanding = "https://www.dns-shop.ru/product/12345678abcdd582/kabel-acme-c20/";
 const dnsExact: Query = { text: "кабель", city: "Москва", sources: ["dns"], requirements: [{ field: "sku", value: "1234567" }], selection: { kind: "product", models: ["Acme C20"] } };
 function dnsLandingBoundary(options: { arrive?: (url: URL) => string; document?: (location: URL) => DnsDocument } = {}) {
@@ -278,11 +474,43 @@ for (const code of ["TAB_LIST_REQUIRED", "SESSION_IN_USE", "BROWSER_POOL_CLOSED"
     };
     const result = await runShopping(b.tool, card ? { ...direct, variantRequirements: undefined } : { ...query, sources: ["dns", "ozon"] });
     expect(result.state).toBe("stopped");
-    expect(result.stop).toMatchObject({ reason: "uncertain_outcome", evidence: [{ field: "browser_operation", value: `list_pages: ${code === "TOKEN_SECRET_FIXTURE" || code === undefined ? "unknown" : code}` }] });
+    expect(result.stop?.reason).toBe("uncertain_outcome");
+    expect(result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "browser_operation", value: `list_pages: ${code === "TOKEN_SECRET_FIXTURE" || code === undefined ? "unknown" : code}` }));
+    let cause = code;
+    if (code === undefined) cause = "missing_code";
+    else if (code === "TOKEN_SECRET_FIXTURE") cause = "unknown_code";
+    expect(result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: `response:list_pages:${cause}` }));
     expect(result.coverage[0]?.status).toBe("technical_error");
     expect(result.coverage[1]?.pages ?? 0).toBe(0);
     expect(result.comparison.offers).toEqual([]);
     expect(JSON.stringify(result)).not.toMatch(/secret-fixture|TOKEN_SECRET/);
+    expect(b.events).toEqual(["get_server_version", "list_pages"]);
+  });
+}
+for (const [stage, expectedStage] of [["admission", "admission"], ["admission:secret-fixture", "unknown"]] as const) {
+  for (const card of [false, true]) test(`runtime сохраняет безопасную стадию ${expectedStage}, карточка=${card}`, async () => {
+    const b = boundary();
+    const list = b.tool.mcp__chrome_devtools_list_pages;
+    b.tool.mcp__chrome_devtools_list_pages = async args => {
+      const result = await list(args) as { details: { structuredContent: Record<string, unknown>; rawContent?: unknown } };
+      Object.assign(result.details.structuredContent, {
+        errorCode: "TAB_LIST_REQUIRED",
+        diagnostic: { stage, message: "secret-fixture" },
+        errorMessage: "secret-fixture",
+      });
+      result.details.rawContent = "secret-fixture";
+      return result;
+    };
+    const result = await runShopping(b.tool, card ? { ...direct, variantRequirements: undefined } : { ...query, sources: ["dns", "ozon"] });
+    expect(result.state).toBe("stopped");
+    expect(result.stop?.reason).toBe("uncertain_outcome");
+    expect(result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "browser_stage", value: expectedStage }));
+    expect(result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: "response:list_pages:TAB_LIST_REQUIRED" }));
+    expect(result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "browser_operation", value: "list_pages: TAB_LIST_REQUIRED" }));
+    expect(result.coverage[0]?.status).toBe("technical_error");
+    expect(result.coverage[1]?.pages ?? 0).toBe(0);
+    expect(result.comparison.offers).toEqual([]);
+    expect(JSON.stringify(result)).not.toContain("secret-fixture");
     expect(b.events).toEqual(["get_server_version", "list_pages"]);
   });
 }
@@ -295,7 +523,9 @@ for (const [code, reason, status] of [["PERMISSION_DENIED", "denied", "blocked"]
     return result;
   };
   const result = await runShopping(b.tool, { ...query, sources: ["dns"] });
-  expect(result.stop).toMatchObject({ reason, evidence: [{ value: `list_pages: ${code}` }] });
+  expect(result.stop?.reason).toBe(reason);
+  expect(result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "browser_operation", value: `list_pages: ${code}` }));
+  expect(result.stop?.evidence).toContainEqual(expect.objectContaining({ field: "browser_diagnostic", value: `response:list_pages:${code}` }));
   expect(result.coverage[0]?.status).toBe(status);
   expect(b.events).toEqual(["get_server_version", "list_pages"]);
 });
