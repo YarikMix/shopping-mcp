@@ -359,6 +359,7 @@ function checkTechnical(query: Query, offer: Offer): "match" | "unknown" | "mism
   // Сертификат проверяется отдельно по конкретной модели, не наследуется из исходного запроса
   return unknown ? "unknown" : "match";
 }
+const identityFields = ["model", "manufacturer", "article", "sku", "variant", "city"] as const;
 const flavors = [["ваниль", "vanilla"], ["карамель", "caramel"], ["шоколад", "chocolate"], ["клубника", "strawberry"], ["мята", "mint"], ["вишня", "cherry"], ["кокос", "coconut"], ["банан", "banana"], ["малина", "raspberry"], ["лимон", "lemon"]];
 
 export function classifyProduct(query: Query, offer: Offer): ProductMatch {
@@ -388,6 +389,9 @@ export function classifyProduct(query: Query, offer: Offer): ProductMatch {
   }
   function property(field: string, wanted: string): "match" | "unknown" | "mismatch" {
     const values = allEvidence.filter(item => normalized(item.field) === normalized(field));
+    const identityField = identityFields.find(key => key === normalized(field));
+    const identityValue = identityField ? offer[identityField] : null;
+    if (identityValue !== null) values.push({ field, value: identityValue, url: offer.url, checkedAt: offer.checkedAt });
     const term = normalized(wanted);
     if (title.includes(`${term}-`) || title.includes(`-${term}`)) return "mismatch";
     if (values.some(item => normalized(item.value) !== normalized(wanted))) return "mismatch";

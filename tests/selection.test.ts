@@ -23,6 +23,13 @@ test("явный другой вкус не занимает точную оче
   expect(groupCandidates(syrup, [other, generic, exact]).exact).toEqual([exact, generic]);
   expect(classifyProduct(syrup, { ...generic, evidence: [{ field: "Вкус", value: "Ваниль", url: generic.url, checkedAt: generic.checkedAt }] }).kind).toBe("exact");
 });
+test("не требует дублировать доказанные поля идентичности в названии и evidence", () => {
+  const card = offer("123", "Barline Сироп Ваниль 375 мл");
+  const q: Query = { ...syrup, requirements: [...syrup.requirements, { field: "sku", value: "123" }, { field: "city", value: "Москва" }] };
+  expect(classifyProduct(q, card).kind).toBe("exact");
+  expect(classifyProduct(q, { ...card, sku: "124" }).kind).toBe("excluded");
+  expect(classifyProduct(q, { ...card, sku: null }).kind).toBe("unknown");
+});
 test("не подменяет вкус, размерность, состав и категорию", () => {
   for (const title of ["Barline Сироп Карамель 375 мл", "Barline Сироп Ваниль-карамель 375 мл", "Barline Сироп без ванили 375 мл", "Barline Сироп Ваниль 2 × 375 мл", "Barline Сироп Ваниль 375 г", "Rioba Сироп Ваниль 1 л", "Barline Свеча Ваниль 375 мл", "Barline Сироп Ваниль 10%", "Barline Сироп набор Ваниль и Карамель 375 мл", "Barline Сироп Ваниль или Карамель 375 мл"])
     expect(["excluded", "unknown"]).toContain(classifyProduct(syrup, offer("1", title)).kind);

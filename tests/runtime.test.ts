@@ -919,7 +919,7 @@ test("фасовки всех магазинов проверяются до в�
 test("уже открытая DNS-карточка учитывается один раз в режиме альтернатив", async () => {
   const landing = "https://www.dns-shop.ru/product/12345678abcdd582/acme-c20-cable/";
   const b = dnsLandingBoundary({ arrive: () => landing, document: () => dnsDocument({ title: "Acme C20 cable" }) });
-  const request: Query = { ...dnsExact, requirements: [], text: "Acme C20 cable", alternatives: { kind: "coded", brand: "Acme", category: "cable", exactText: "Acme C20 cable", widerText: "Example D20 cable", replacementModel: "Example D20", allowPack: false, allowBrand: true } };
+  const request: Query = { ...dnsExact, text: "Acme C20 cable", alternatives: { kind: "coded", brand: "Acme", category: "cable", exactText: "Acme C20 cable", widerText: "Example D20 cable", replacementModel: "Example D20", allowPack: false, allowBrand: true } };
   const result = await runShopping(b.tool, request);
   expect(result.comparison.offers[0]).toMatchObject({ status: "confirmed", reasons: [] });
   expect(result.coverage[0]).toMatchObject({ checkedCards: 1, pages: 1, expanded: false });
